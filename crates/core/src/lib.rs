@@ -10,6 +10,7 @@ pub mod filters;
 pub mod hooks;
 pub mod inventory;
 pub mod paths;
+pub mod perf;
 pub mod preview;
 pub mod rc;
 pub mod rclone;

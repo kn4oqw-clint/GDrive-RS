@@ -1,6 +1,7 @@
 //! The app's own configuration (`config.toml`): global settings and sync jobs.
 //! rclone's `rclone.conf` and its OAuth tokens are never copied here.
 
+use crate::perf::SpeedProfile;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +117,8 @@ pub struct Job {
     pub log_level: LogLevel,
     /// Further rclone flags, shell-quoted. Safety-relevant flags are rejected.
     pub extra_flags: String,
+    /// Transfer speed profile; the user's extra_flags override its flags.
+    pub speed: SpeedProfile,
     /// Enable the timer so syncing starts with the user session (or at boot with linger).
     pub start_on_login: bool,
     /// Offset from the RC base port; unique per job.
@@ -142,6 +145,7 @@ impl Default for Job {
             bwlimit: None,
             log_level: LogLevel::Info,
             extra_flags: String::new(),
+            speed: SpeedProfile::default(),
             start_on_login: true,
             rc_slot: 0,
             created: None,

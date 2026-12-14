@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, Job};
 use crate::paths::AppPaths;
+use crate::perf::perf_args;
 use crate::LOCKED_EXIT_CODE;
 
 pub const FLOCK: &str = "/usr/bin/flock";
@@ -133,6 +134,9 @@ pub fn bisync_args(
         RunKind::Force => a.push("--force".into()),
         RunKind::ForceDryRun => a.extend(["--force".into(), "--dry-run".into()]),
     }
+    let extras = job.extra_flag_words().map_err(anyhow::Error::msg)?;
+    let full = matches!(kind, RunKind::Resync | RunKind::ResyncDryRun);
+    a.extend(perf_args(job.speed, full, &extras));
     if let Some(bw) = job.bwlimit.as_deref().filter(|b| !b.trim().is_empty()) {
         a.push(format!("--bwlimit={}", bw.trim()));
     }
@@ -146,7 +150,6 @@ pub fn bisync_args(
     {
         a.push(format!("--password-command={}", pc.trim()));
     }
-    let extras = job.extra_flag_words().map_err(anyhow::Error::msg)?;
     a.extend(extras);
     Ok(a)
 }
@@ -211,6 +214,10 @@ pub fn newer_from_remote_argv(
     } else {
         a.push(format!("--backup-dir={}", backup_dir.display()));
     }
+    // Part of a full re-sync, so it gets the same speed flags. Flags the user set
+    // are left out here too (their extras are bisync-only and not passed to copy).
+    let user = job.extra_flag_words().unwrap_or_default();
+    a.extend(perf_args(job.speed, true, &user));
     if let Some(bw) = job.bwlimit.as_deref().filter(|b| !b.trim().is_empty()) {
         a.push(format!("--bwlimit={}", bw.trim()));
     }
@@ -407,6 +414,40 @@ mod tests {
         assert!(!a
             .iter()
             .any(|x| x == "--resync" || x == "--force" || x == "--dry-run"));
+    }
+
+    #[test]
+    fn speed_profile_flags_go_before_user_flags() {
+        let (cfg, mut job, paths) = fixture();
+        let opts = ArgOptions::default();
+        let a = bisync_args(&cfg, &job, &paths, RunKind::Resync, &opts).unwrap();
+        for f in [
+            "--transfers=8",
+            "--checkers=16",
+            "--fast-list",
+            "--order-by=size,ascending",
+            "--drive-stop-on-upload-limit",
+        ] {
+            assert!(a.contains(&f.to_string()), "missing {f} in {a:?}");
+        }
+        // The user's --drive-chunk-size wins: the profile does not pass its own.
+        assert!(!a.iter().any(|x| x.starts_with("--drive-chunk-size=")));
+        let pos = |w: &str| a.iter().position(|x| x == w).unwrap();
+        assert!(pos("--transfers=8") < pos("--drive-chunk-size"));
+        let a = bisync_args(&cfg, &job, &paths, RunKind::Sync, &opts).unwrap();
+        assert!(a.contains(&"--transfers=4".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("--order-by")));
+        job.speed = crate::perf::SpeedProfile::Gentle;
+        let a = bisync_args(&cfg, &job, &paths, RunKind::Resync, &opts).unwrap();
+        assert!(a.contains(&"--transfers=2".to_string()));
+        assert!(!a.contains(&"--fast-list".to_string()));
+        job.speed = crate::perf::SpeedProfile::Balanced;
+        let c = newer_from_remote_argv(&cfg, &job, &paths, true, None, Path::new("/b"));
+        assert!(c.contains(&"--transfers=8".to_string()));
+        assert!(
+            !c.iter().any(|x| x == "64M"),
+            "user extras stay out of copy"
+        );
     }
 
     #[test]

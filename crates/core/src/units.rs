@@ -485,7 +485,7 @@ mod tests {
 /usr/bin/rclone bisync \"/home/u/Work Docs\" \"gdrive:Work Docs\" --check-access --check-filename=RCLONE_TEST \
 --max-delete=50 --filters-file=/home/u/.config/rclone-gdrive-manager/filters/docs.filter --drive-skip-gdocs --log-level=INFO \
 --log-file=/home/u/.local/state/rclone-gdrive-manager/logs/docs.log --rc --rc-addr=127.0.0.1:5593 \
---drive-chunk-size 64M"
+--transfers=4 --checkers=8 --fast-list --drive-stop-on-upload-limit --drive-chunk-size 64M"
         );
         assert!(svc.contains("Type=oneshot"));
         let cond = svc

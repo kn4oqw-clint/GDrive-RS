@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gdrive_sync_core::config::{suggest_job_id, AppConfig, Job, LogLevel};
+use gdrive_sync_core::perf::SpeedProfile;
 use gdrive_sync_core::remote::{self, RemoteInfo};
 use relm4::{adw, gtk};
 
@@ -277,7 +278,26 @@ pub fn open(
     page.add(&g_safe);
 
     // Advanced.
-    let g_adv = adw::PreferencesGroup::builder().title("Advanced").build();
+    let g_adv = adw::PreferencesGroup::builder()
+        .title("Advanced")
+        .description("Additional rclone flags below override the speed settings.")
+        .build();
+    let speeds = gtk::StringList::new(&SpeedProfile::ALL.map(|p| p.label()));
+    let speed_row = adw::ComboRow::builder()
+        .title("Transfer speed")
+        .model(&speeds)
+        .build();
+    let speed_index = SpeedProfile::ALL
+        .iter()
+        .position(|p| *p == base.speed)
+        .unwrap_or(0);
+    speed_row.set_selected(speed_index as u32);
+    speed_row.set_subtitle(SpeedProfile::ALL[speed_index].description());
+    speed_row.connect_selected_notify(|row| {
+        let i = (row.selected() as usize).min(SpeedProfile::ALL.len() - 1);
+        row.set_subtitle(SpeedProfile::ALL[i].description());
+    });
+    g_adv.add(&speed_row);
     let bw_row = adw::EntryRow::builder()
         .title("Bandwidth limit (--bwlimit, e.g. 10M or 08:00,512k)")
         .text(base.bwlimit.clone().unwrap_or_default())
@@ -337,6 +357,8 @@ pub fn open(
                 log_level: LogLevel::ALL
                     [(level_row.selected() as usize).min(LogLevel::ALL.len() - 1)],
                 extra_flags: extra_row.text().trim().to_string(),
+                speed: SpeedProfile::ALL
+                    [(speed_row.selected() as usize).min(SpeedProfile::ALL.len() - 1)],
                 start_on_login: startup.is_active(),
                 ..base.clone()
             };
