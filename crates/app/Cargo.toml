@@ -1,0 +1,39 @@
+[package]
+name = "rclone-gdrive-manager"
+description = "GTK4 manager for two-way Google Drive sync with rclone bisync and systemd user units"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# GTK 4.8 / libadwaita 1.2 APIs only, so it builds on Debian 12 as well as 13.
+rust-version = "1.85"
+
+[[bin]]
+name = "rclone-gdrive-manager"
+path = "src/main.rs"
+
+[dependencies]
+gdrive-sync-core = { path = "../core" }
+relm4 = { version = "0.10", features = ["libadwaita", "gnome_43"] }
+ksni = { version = "0.3", features = ["blocking"] }
+notify-rust = "4"
+async-channel = "2"
+anyhow = "1"
+chrono = "0.4"
+
+[package.metadata.deb]
+maintainer = "Clint Chance <clint@thechance.family>"
+copyright = "2026, Clint Chance"
+extended-description = """\
+Native GTK4 desktop tool that manages two-way synchronization between local \
+folders and Google Drive using rclone bisync and systemd user units, with \
+per-file exclusions, timers, file-change triggers and live transfer status."""
+depends = "$auto, rclone (>= 1.58), util-linux, systemd"
+recommends = "gnome-shell-extension-appindicator"
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/rclone-gdrive-manager", "usr/bin/", "755"],
+    ["../../packaging/family.thechance.RcloneGDriveManager.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/family.thechance.RcloneGDriveManager.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../README.md", "usr/share/doc/rclone-gdrive-manager/README.md", "644"],
+]

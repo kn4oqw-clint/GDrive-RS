@@ -1,0 +1,38 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Output of `rclone-gdrive-manager --version`, and how you installed it (.deb, tarball, AppImage, source).
+    validations:
+      required: true
+  - type: input
+    id: rclone
+    attributes:
+      label: rclone version
+      description: First line of `rclone version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution and desktop
+      description: For example "Debian 13, KDE Plasma 6" or "Ubuntu 24.04, GNOME with AppIndicator extension".
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: From View Log, or `journalctl --user -u 'rclone-gdrive-*' -n 200`. Remove anything private.
+      render: text

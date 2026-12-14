@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rclone Google Drive Sync
+GenericName=Cloud Sync
+Comment=Two-way Google Drive sync with rclone bisync, per-file exclusions and systemd timers
+Exec=rclone-gdrive-manager
+Icon=family.thechance.RcloneGDriveManager
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=rclone;Google Drive;sync;bisync;backup;cloud;
+StartupNotify=true
+SingleMainWindow=true
