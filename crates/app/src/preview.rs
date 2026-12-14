@@ -392,6 +392,17 @@ impl RunCtx {
         }
 
         self.send(PreviewEventKind::Phase(PreviewPhase::Compare));
+        // A change of backend flags renames the listings bisync looks for; carry the
+        // prior ones over so the preview does not fail as if they were lost.
+        let (p, c, id, kind) = (
+            self.paths.clone(),
+            self.cfg.clone(),
+            self.job.id.clone(),
+            self.kind,
+        );
+        gtk::gio::spawn_blocking(move || hooks::adopt_listings(&p, &c, &id, kind))
+            .await
+            .ok();
         let mut argv = locked_bisync_argv(
             &self.cfg,
             &self.job,

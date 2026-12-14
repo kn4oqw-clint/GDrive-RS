@@ -112,6 +112,14 @@ reconnect. The secret is never
 logged, and error text has it masked. It is briefly visible in the rclone process's
 arguments while the update runs.
 
+Listing names: rclone renames a remote whose backend options are set on the
+command line (`gdrive{YRXYK}` with --drive-skip-gdocs), and bisync names its listing
+files after that name. A new app version, a speed profile change or a first sync's
+--drive-chunk-size therefore changes the name. Before every run (pre-run hook,
+foreground runs and previews) `listings::adopt_newest` predicts the name and copies
+the newest complete pair of the job's listings to it. It does nothing for non-Drive
+remotes or backend flags whose rclone text form it does not know.
+
 ## Deviations from docs/SPEC.md
 
 | Spec | Implementation | Why |
