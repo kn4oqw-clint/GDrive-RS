@@ -50,19 +50,65 @@ pub fn open(
         body.append(&existing);
         let (cfg2, list, tx2, win2) = (cfg.clone(), existing.clone(), tx.clone(), win.clone());
         let cfg3 = cfg.clone();
+        let client_note = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        client_note.set_visible(false);
+        let note = ui::dim_label(
+            "Remotes marked \u{201c}shared app ID\u{201d} use rclone\u{2019}s Google client, whose request limits are shared by every rclone user. That can slow syncing. Your own client ID is free and only takes a few minutes to create.",
+        );
+        note.set_wrap(true);
+        client_note.append(&note);
+        client_note.append(
+            &gtk::LinkButton::builder()
+                .label("How to make your own client ID")
+                .uri(remote::OWN_CLIENT_ID_DOCS)
+                .halign(gtk::Align::Start)
+                .build(),
+        );
+        let note_box = client_note.clone();
         ui::run_blocking(
-            move || remote::list_remotes(&cfg2),
-            move |r| match r {
+            move || {
+                let remotes = remote::list_remotes(&cfg2);
+                // Only whether a client ID is set is read; secrets are not kept.
+                let own = remote::own_client_ids(&cfg2).unwrap_or_default();
+                (remotes, own)
+            },
+            move |(r, own)| match r {
                 Ok(remotes) if remotes.is_empty() => {
                     list.append(&ui::dim_label("  No remotes configured yet."))
                 }
                 Ok(remotes) => {
                     for r in remotes {
+                        let own_id = own.iter().find(|(n, _)| *n == r.name).map(|(_, o)| *o);
+                        let subtitle = match (r.kind.as_str(), own_id) {
+                            ("drive", Some(true)) => {
+                                "Google Drive \u{b7} own client ID".to_string()
+                            }
+                            ("drive", Some(false)) => {
+                                note_box.set_visible(true);
+                                "Google Drive \u{b7} shared app ID (slower)".to_string()
+                            }
+                            ("drive", None) => "Google Drive".to_string(),
+                            (k, _) => k.to_string(),
+                        };
                         let row = adw::ActionRow::builder()
                             .title(gtk::glib::markup_escape_text(&r.name).as_str())
-                            .subtitle(&r.kind)
+                            .subtitle(gtk::glib::markup_escape_text(&subtitle).as_str())
                             .build();
                         if r.kind == "drive" {
+                            let c = gtk::Button::builder()
+                                .label(if own_id == Some(true) {
+                                    "Change Client ID\u{2026}"
+                                } else {
+                                    "Use Own Client ID\u{2026}"
+                                })
+                                .valign(gtk::Align::Center)
+                                .build();
+                            let (tx, cfg, win, name) =
+                                (tx2.clone(), cfg3.clone(), win2.clone(), r.name.clone());
+                            c.connect_clicked(move |_| {
+                                client_id_dialog(&win, &cfg, &name, tx.clone());
+                            });
+                            row.add_suffix(&c);
                             let b = gtk::Button::builder()
                                 .label("Re-authorize")
                                 .valign(gtk::Align::Center)
@@ -83,6 +129,7 @@ pub fn open(
                 Err(e) => list.append(&ui::label(&format!("Could not list remotes: {e:#}"))),
             },
         );
+        body.append(&client_note);
         body.append(&ui::heading("Add a Google Drive remote"));
     }
 
@@ -238,5 +285,90 @@ pub fn open(
             });
         });
     }
+    win.present();
+}
+
+/// Set a Drive remote's own OAuth client ID and secret, then reconnect so Google
+/// issues a token for that client. The secret field is masked and the secret is
+/// never logged or shown again.
+fn client_id_dialog(parent: &adw::Window, cfg: &AppConfig, name: &str, tx: relm4::Sender<AppMsg>) {
+    let (win, header, content) = ui::dialog_window(parent, "Own Google Client ID", 520, 420);
+    let save = gtk::Button::with_label("Save and Reconnect");
+    save.add_css_class("suggested-action");
+    header.pack_end(&save);
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_start(18)
+        .margin_end(18)
+        .margin_top(18)
+        .margin_bottom(18)
+        .build();
+    let intro = ui::label(&format!(
+        "Paste the OAuth client ID and secret you created in Google Cloud for \u{201c}{name}\u{201d}. After saving, your browser opens to reconnect the account."
+    ));
+    intro.set_wrap(true);
+    body.append(&intro);
+    body.append(
+        &gtk::LinkButton::builder()
+            .label("How to make your own client ID")
+            .uri(remote::OWN_CLIENT_ID_DOCS)
+            .halign(gtk::Align::Start)
+            .build(),
+    );
+    let id_row = adw::EntryRow::builder().title("Client ID").build();
+    let secret_row = adw::PasswordEntryRow::builder()
+        .title("Client secret")
+        .build();
+    let group = adw::PreferencesGroup::new();
+    group.add(&id_row);
+    group.add(&secret_row);
+    body.append(&group);
+    let error = ui::label("");
+    error.add_css_class("error");
+    error.set_wrap(true);
+    error.set_visible(false);
+    body.append(&error);
+    content.append(&body);
+    let (cfg, name, parent) = (cfg.clone(), name.to_string(), parent.clone());
+    let win2 = win.clone();
+    save.connect_clicked(move |b| {
+        let id = id_row.text().to_string();
+        let secret = secret_row.text().to_string();
+        if let Err(e) = remote::validate_client_credentials(&id, &secret) {
+            error.set_label(&format!("{e:#}"));
+            error.set_visible(true);
+            return;
+        }
+        b.set_sensitive(false);
+        let (cfg2, name2) = (cfg.clone(), name.clone());
+        let (cfg3, name3, tx, win, parent, error, b) = (
+            cfg.clone(),
+            name.clone(),
+            tx.clone(),
+            win2.clone(),
+            parent.clone(),
+            error.clone(),
+            b.clone(),
+        );
+        ui::run_blocking(
+            move || remote::set_own_client_id(&cfg2, &name2, &id, &secret),
+            move |r| match r {
+                Ok(()) => {
+                    win.close();
+                    let top = parent.transient_for();
+                    parent.close();
+                    if let Some(top) = top {
+                        open(&top, &cfg3, Some(name3), tx);
+                    }
+                }
+                Err(e) => {
+                    error.set_label(&format!("Could not save the client ID: {e:#}"));
+                    error.set_visible(true);
+                    b.set_sensitive(true);
+                }
+            },
+        );
+    });
     win.present();
 }

@@ -203,6 +203,92 @@ pub fn start_reauthorization(
     spawn_streaming(cmd, on_line, on_exit)
 }
 
+/// rclone's docs page on creating your own Google Drive client ID.
+pub const OWN_CLIENT_ID_DOCS: &str = "https://rclone.org/drive/#making-your-own-client-id";
+
+/// Whether each Drive remote has its own OAuth client ID. Remotes without one use
+/// rclone's shared client ID, whose request quota is shared by every rclone user,
+/// which makes Drive slower. Only each remote's type and whether client_id is set
+/// are read from the dump; tokens and secrets are dropped at once and never logged.
+pub fn parse_own_client_ids(dump_json: &str) -> Result<Vec<(String, bool)>> {
+    let v: serde_json::Value =
+        serde_json::from_str(dump_json).context("parsing rclone config dump")?;
+    let mut out: Vec<(String, bool)> = v
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, r)| r.get("type").and_then(|t| t.as_str()) == Some("drive"))
+                .map(|(name, r)| {
+                    let own = r
+                        .get("client_id")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|c| !c.trim().is_empty());
+                    (name.clone(), own)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    Ok(out)
+}
+
+/// Drive remotes and whether each uses its own client ID (rclone config dump).
+pub fn own_client_ids(cfg: &AppConfig) -> Result<Vec<(String, bool)>> {
+    let mut cmd = rclone_command(cfg);
+    cmd.args(["config", "dump"]);
+    parse_own_client_ids(&run_capture(cmd)?)
+}
+
+/// Check a client ID and secret before saving. Messages never repeat the secret.
+pub fn validate_client_credentials(client_id: &str, client_secret: &str) -> Result<()> {
+    let id = client_id.trim();
+    if id.is_empty()
+        || id.chars().any(char::is_whitespace)
+        || !id.ends_with(".apps.googleusercontent.com")
+    {
+        bail!("The client ID should look like 1234-abc.apps.googleusercontent.com.");
+    }
+    let secret = client_secret.trim();
+    if secret.is_empty() || secret.chars().any(char::is_whitespace) {
+        bail!("Enter the client secret from the same Google Cloud credential.");
+    }
+    Ok(())
+}
+
+/// Store a remote's own client ID and secret with rclone config update, without
+/// refreshing the token; the user reconnects afterwards so a token is issued for the
+/// new client. Errors are cleaned so the secret never appears in them.
+pub fn set_own_client_id(
+    cfg: &AppConfig,
+    name: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<()> {
+    validate_remote_name(name)?;
+    validate_client_credentials(client_id, client_secret)?;
+    let secret = client_secret.trim();
+    let mut cmd = rclone_command(cfg);
+    cmd.args([
+        "config",
+        "update",
+        name,
+        "client_id",
+        client_id.trim(),
+        "client_secret",
+        secret,
+        "config_refresh_token",
+        "false",
+        "--non-interactive",
+    ]);
+    match run_capture(cmd) {
+        Ok(_) => Ok(()),
+        Err(e) => bail!(
+            "{}",
+            format!("{e:#}").replace(secret, "\u{2022}\u{2022}\u{2022}")
+        ),
+    }
+}
+
 pub fn validate_remote_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -282,6 +368,36 @@ mod tests {
             find_auth_url("NOTICE: Log in and authorize rclone for access"),
             None
         );
+    }
+
+    #[test]
+    fn own_client_id_detection_reads_only_type_and_id() {
+        let dump = r#"{
+            "gdrive": {"type": "drive", "scope": "drive", "token": "{\"access_token\":\"x\"}"},
+            "work": {"type": "drive", "client_id": "1-a.apps.googleusercontent.com", "client_secret": "s"},
+            "blank": {"type": "drive", "client_id": "  "},
+            "local": {"type": "alias", "remote": "/tmp"}
+        }"#;
+        assert_eq!(
+            parse_own_client_ids(dump).unwrap(),
+            vec![
+                ("blank".to_string(), false),
+                ("gdrive".to_string(), false),
+                ("work".to_string(), true)
+            ]
+        );
+        assert!(parse_own_client_ids("not json").is_err());
+    }
+
+    #[test]
+    fn client_credentials_are_checked_without_echoing_the_secret() {
+        assert!(validate_client_credentials("1-a.apps.googleusercontent.com", "GOCSPX-x").is_ok());
+        let e = validate_client_credentials("nope", "GOCSPX-x")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("GOCSPX"));
+        assert!(validate_client_credentials("1-a.apps.googleusercontent.com", " ").is_err());
+        assert!(validate_client_credentials("1 a.apps.googleusercontent.com", "x").is_err());
     }
 
     #[test]
