@@ -2,7 +2,9 @@
 //! generated systemd units call. Hooks never touch GTK, so they work headless.
 
 mod app;
+mod choose;
 mod dialogs;
+mod inventory;
 mod notify;
 mod poll;
 mod preview;
