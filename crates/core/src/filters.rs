@@ -343,6 +343,23 @@ struct CompiledRule {
     catch_all: bool,
 }
 
+/// The folder globs leading to an include glob, deepest first: `/A/B/**` gives
+/// `/A/B/` and `/A/`. Parts containing `**` are skipped (they match any folder).
+fn parent_dir_globs(glob: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut g = glob;
+    while let Some(i) = g.rfind('/') {
+        g = &g[..i];
+        if g.is_empty() {
+            break;
+        }
+        if !g.contains("**") {
+            out.push(format!("{g}/"));
+        }
+    }
+    out
+}
+
 /// Decides whether a relative path is excluded by a job's filter rules.
 pub struct FilterMatcher {
     rules: Vec<CompiledRule>,
@@ -363,7 +380,15 @@ impl FilterMatcher {
         };
         push(true, &format!("/{}", escape_glob(check_filename)), false);
         for r in rules {
-            push(r.action == Action::Include, &r.glob(), false);
+            let glob = r.glob();
+            if r.action == Action::Include {
+                // Like rclone's addDirGlobs: an include also includes the folders
+                // leading to it, so rclone descends into an otherwise excluded parent.
+                for dir in parent_dir_globs(&glob) {
+                    push(true, &dir, false);
+                }
+            }
+            push(r.action == Action::Include, &glob, false);
         }
         if mode == FilterMode::Include {
             push(false, "**", true);
@@ -510,6 +535,28 @@ mod tests {
         assert!(!m.is_excluded("RCLONE_TEST", false));
         assert!(m.is_excluded("Music/song.mp3", false));
         assert!(m.is_excluded("other.md", false));
+    }
+
+    #[test]
+    fn matcher_follows_rclone_for_reincluded_children() {
+        // Checked against rclone 1.60: the deeper include wins because it comes first
+        // and implies its parent folders.
+        let rules = vec![
+            FilterRule::include_folder("Documents/Invoices"),
+            FilterRule::exclude_folder("Documents"),
+        ];
+        let m = FilterMatcher::new(FilterMode::Exclude, &rules, "RCLONE_TEST");
+        assert!(!m.is_excluded("Documents/Invoices/a.pdf", false));
+        assert!(!m.is_excluded("Documents/Invoices", true));
+        assert!(m.is_excluded("Documents/Drafts/b.txt", false));
+        assert!(m.is_excluded("Documents/Drafts", true));
+        assert!(m.is_excluded("Documents/x.txt", false));
+        assert!(!m.is_excluded("Archive/c", false));
+        assert_eq!(
+            parent_dir_globs("/A/B/**"),
+            vec!["/A/B/".to_string(), "/A/".to_string()]
+        );
+        assert!(parent_dir_globs("*.pdf").is_empty());
     }
 
     #[test]
