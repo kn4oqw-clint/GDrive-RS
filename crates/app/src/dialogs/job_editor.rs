@@ -216,7 +216,12 @@ pub fn open(
         let cfg = cfg.clone();
         let tx = tx.clone();
         add_remote.connect_clicked(move |_| {
-            super::remote_setup::open(win.upcast_ref(), &cfg, None, tx.clone());
+            super::remote_setup::open(
+                win.upcast_ref(),
+                &cfg,
+                super::remote_setup::Mode::New,
+                tx.clone(),
+            );
         });
     }
     // Remote list refreshes when this window regains focus (e.g. after adding a remote).
