@@ -9,6 +9,7 @@ pub mod config;
 pub mod filters;
 pub mod hooks;
 pub mod paths;
+pub mod preview;
 pub mod rc;
 pub mod rclone;
 pub mod remote;
