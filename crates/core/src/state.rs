@@ -61,6 +61,9 @@ pub enum BlockReason {
     Critical,
     /// The local folder is on an rclone/FUSE mount; the job needs a real local folder.
     UnsafeLocalPath,
+    /// Google's daily upload limit stopped the run. Automatic runs wait; once the
+    /// limit resets, a reviewed re-sync continues (rclone needs one after the abort).
+    UploadLimit,
 }
 
 impl BlockReason {
@@ -72,6 +75,7 @@ impl BlockReason {
             Issue::NeedsResync(_) => Some(Self::NeedsBaseline),
             Issue::Critical(_) => Some(Self::Critical),
             Issue::UnsafeLocalPath(_) => Some(Self::UnsafeLocalPath),
+            Issue::UploadLimit(_) => Some(Self::UploadLimit),
             _ => None,
         }
     }
@@ -84,6 +88,7 @@ impl BlockReason {
             Self::AccessCheckFailed => "Stopped: access check failed",
             Self::Critical => "Stopped: rclone hit a serious error",
             Self::UnsafeLocalPath => "Stopped: local folder is not on a local disk",
+            Self::UploadLimit => "Paused until tomorrow: Google\u{2019}s daily upload limit",
         }
     }
 
@@ -110,6 +115,9 @@ impl BlockReason {
             Self::Critical => "rclone stopped and can't continue on its own. Review a preview, then re-sync both sides.",
             Self::UnsafeLocalPath => {
                 "The local folder is inside a mounted cloud or network filesystem, not on a local disk. Edit the job and choose a folder on a local disk; you review a preview before it syncs again."
+            }
+            Self::UploadLimit => {
+                "Google allows about 750 GB of uploads a day. After the limit resets, review the preview and re-sync both sides; files already uploaded are not sent again."
             }
         }
     }

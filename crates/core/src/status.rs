@@ -12,7 +12,7 @@ use crate::config::{GlobalSettings, Job};
 use crate::rc::{Stats, TransferredItem};
 use crate::rclone::RunKind;
 use crate::runlog::Issue;
-use crate::state::{Block, JobState, Outcome};
+use crate::state::{Block, BlockReason, JobState, Outcome};
 use crate::units::UnitProps;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,6 +27,8 @@ pub enum JobStatus {
     AuthExpired,
     /// Automatic runs stopped until the user reviews (critical error, deletes, filters).
     Blocked,
+    /// Google's daily upload limit: waiting for it to reset. Not an error.
+    UploadLimit,
 }
 
 impl JobStatus {
@@ -40,6 +42,7 @@ impl JobStatus {
             JobStatus::Error => "Error",
             JobStatus::AuthExpired => "Authorization expired",
             JobStatus::Blocked => "Needs review",
+            JobStatus::UploadLimit => "Paused until tomorrow",
         }
     }
 
@@ -54,6 +57,7 @@ impl JobStatus {
             JobStatus::Error => "dialog-error-symbolic",
             JobStatus::AuthExpired => "dialog-password-symbolic",
             JobStatus::Blocked => "dialog-warning-symbolic",
+            JobStatus::UploadLimit => "media-playback-pause-symbolic",
         }
     }
 
@@ -290,7 +294,11 @@ impl Watchdog {
             let b = obs.block.as_ref().unwrap();
             alerts.push(Alert::Blocked {
                 job_id: id.clone(),
-                message: format!("{}: {}", b.reason.title(), b.message),
+                message: if b.reason == BlockReason::UploadLimit {
+                    format!("{}. {}", b.reason.title(), b.reason.advice())
+                } else {
+                    format!("{}: {}", b.reason.title(), b.message)
+                },
             });
         }
         mem.blocked = blocked_now;
@@ -353,6 +361,16 @@ impl Watchdog {
                     headline
                 },
                 detail,
+            )
+        } else if let Some(b) = obs
+            .block
+            .as_ref()
+            .filter(|b| b.reason == BlockReason::UploadLimit)
+        {
+            (
+                JobStatus::UploadLimit,
+                b.reason.title().to_string(),
+                b.reason.advice().to_string(),
             )
         } else if let Some(b) = &obs.block {
             (
@@ -548,6 +566,39 @@ mod tests {
         assert!(matches!(&a[0], Alert::Blocked { message, .. } if message.contains("7 of 9")));
         let (_, a) = w.evaluate(&job(), &GlobalSettings::default(), obs(), Local::now());
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn upload_limit_shows_as_paused_until_tomorrow() {
+        let mut w = Watchdog::default();
+        let obs = Observation {
+            block: Some(Block {
+                reason: BlockReason::UploadLimit,
+                message: "googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+                    .into(),
+                since: Local::now(),
+            }),
+            ..Default::default()
+        };
+        let (v, a) = w.evaluate(&job(), &GlobalSettings::default(), obs, Local::now());
+        assert_eq!(v.status, JobStatus::UploadLimit);
+        assert!(!v.status.is_problem());
+        assert!(v.headline.starts_with("Paused until tomorrow"));
+        assert!(
+            !v.detail.contains("googleapi"),
+            "raw error stays in the log"
+        );
+        assert!(
+            matches!(&a[..], [Alert::Blocked { message, .. }] if message.starts_with("Paused until tomorrow"))
+        );
+        assert_eq!(
+            crate::preview::display_state(Some(&v), false),
+            crate::preview::DisplayState::UploadLimit
+        );
+        assert_eq!(
+            BlockReason::UploadLimit.recovery_kind(),
+            RunKind::ResyncDryRun
+        );
     }
 
     #[test]

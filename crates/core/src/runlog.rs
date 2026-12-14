@@ -214,6 +214,8 @@ pub enum Issue {
     AuthExpired(String),
     /// The job's RC port was taken, so rclone refused to start.
     RcPortConflict(String),
+    /// Google's daily upload limit (about 750 GB a day) was reached.
+    UploadLimit(String),
     /// Something else failed.
     Other(String),
 }
@@ -230,6 +232,7 @@ impl Issue {
             | Issue::Offline(m)
             | Issue::AuthExpired(m)
             | Issue::RcPortConflict(m)
+            | Issue::UploadLimit(m)
             | Issue::Other(m) => m,
         }
     }
@@ -245,6 +248,7 @@ impl Issue {
             Issue::Offline(_) => "Offline",
             Issue::AuthExpired(_) => "Authorization expired",
             Issue::RcPortConflict(_) => "Monitoring port in use",
+            Issue::UploadLimit(_) => "Google\u{2019}s daily upload limit reached",
             Issue::Other(_) => "Sync failed",
         }
     }
@@ -259,6 +263,7 @@ impl Issue {
                 | Issue::NeedsResync(_)
                 | Issue::Critical(_)
                 | Issue::UnsafeLocalPath(_)
+                | Issue::UploadLimit(_)
         )
     }
 }
@@ -293,6 +298,15 @@ const OFFLINE_SIGNS: &[&str] = &[
     "temporary failure in name resolution",
     "context deadline exceeded",
     "couldn't connect",
+];
+/// Google's daily upload quota. With --drive-stop-on-upload-limit rclone logs
+/// "Received upload limit error: googleapi: Error 403: User rate limit exceeded.,
+/// userRateLimitExceeded" and stops; without it the same 403 ends up in the final
+/// errors after rclone gives up retrying. Lowercase.
+const UPLOAD_LIMIT_SIGNS: &[&str] = &[
+    "received upload limit error",
+    "userratelimitexceeded",
+    "user rate limit exceeded",
 ];
 const AUTH_SIGNS: &[&str] = &[
     "invalid_grant",
@@ -366,6 +380,15 @@ pub fn analyze_run(lines: &[&str], exit_code: Option<i32>) -> RunAnalysis {
         ))
     } else if errors.contains("cannot find prior Path1 or Path2 listings") {
         Some(Issue::NeedsResync(first_error.clone().unwrap_or_default()))
+    } else if contains_any(&lower, UPLOAD_LIMIT_SIGNS) {
+        // Checked before the critical error it causes: the limit is the reason.
+        Some(Issue::UploadLimit(
+            a.error_lines
+                .iter()
+                .find(|e| contains_any(&e.to_lowercase(), UPLOAD_LIMIT_SIGNS))
+                .cloned()
+                .unwrap_or(errors.clone()),
+        ))
     } else if contains_any(&errors, AUTH_SIGNS) {
         Some(Issue::AuthExpired(
             a.error_lines
@@ -635,6 +658,45 @@ Failed to bisync: too many deletes"#;
         assert!(
             matches!(a.issue, Some(Issue::AccessCheckFailed(ref m)) if m.contains("Path2 count 0"))
         );
+    }
+
+    #[test]
+    fn detects_google_daily_upload_limit() {
+        // With --drive-stop-on-upload-limit (rclone 1.60 drive backend wording).
+        let stopped = [
+            "<3>ERROR : Google drive root 'Sync': Received upload limit error: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            "<3>ERROR : big.iso: Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            "<3>ERROR : Bisync critical error: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            "<3>ERROR : Bisync aborted. Must run --resync to recover.",
+        ];
+        let a = analyze_run(&stopped, Some(2));
+        assert!(
+            matches!(a.issue, Some(Issue::UploadLimit(ref m)) if m.contains("Received upload limit error")),
+            "{:?}",
+            a.issue
+        );
+        assert!(a.issue.as_ref().unwrap().blocks_automatic_runs());
+        assert_eq!(
+            a.issue
+                .as_ref()
+                .and_then(crate::state::BlockReason::from_issue),
+            Some(crate::state::BlockReason::UploadLimit)
+        );
+        // Without the flag: the same 403 after retries are exhausted.
+        let retried = ["<3>ERROR : big.iso: Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"];
+        assert!(matches!(
+            analyze_run(&retried, Some(1)).issue,
+            Some(Issue::UploadLimit(_))
+        ));
+        // A plain critical error stays critical.
+        let critical = [
+            "<3>ERROR : Bisync critical error: path1 listing failed",
+            "<3>ERROR : Bisync aborted. Must run --resync to recover.",
+        ];
+        assert!(matches!(
+            analyze_run(&critical, Some(2)).issue,
+            Some(Issue::Critical(_))
+        ));
     }
 
     #[test]

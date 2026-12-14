@@ -850,7 +850,11 @@ impl App {
         let (summary, body, urgent, enabled) = match alert {
             Alert::ProlongedFailure { job_id, message } => (format!("Sync failing: {}", self.label_of(&job_id)), message, true, s.notify_failures),
             Alert::Blocked { job_id, message } => (
-                format!("Sync stopped: {}", self.label_of(&job_id)),
+                if message.starts_with(BlockReason::UploadLimit.title()) {
+                    format!("Paused until tomorrow: {}", self.label_of(&job_id))
+                } else {
+                    format!("Sync stopped: {}", self.label_of(&job_id))
+                },
                 format!("{message}\nOpen the app to review."),
                 true,
                 s.notify_failures,
@@ -2523,21 +2527,23 @@ impl App {
                 }
                 _ => "Review and Re-sync\u{2026}",
             };
-            // A pending first or post-filter review is a decision, not a failure.
+            // A pending first or post-filter review is a decision, and the daily
+            // upload limit is a wait; neither is a failure.
             let kind = if matches!(
                 b.reason,
-                BlockReason::NeedsBaseline | BlockReason::FiltersChanged
+                BlockReason::NeedsBaseline | BlockReason::FiltersChanged | BlockReason::UploadLimit
             ) {
                 BannerKind::Warning
             } else {
                 BannerKind::Error
             };
-            return Some(spec(
-                kind,
-                b.reason.title(),
-                format!("{} {}", b.message, b.reason.advice()),
-                action,
-            ));
+            // Google's raw quota error is in the log, not the banner.
+            let text = if b.reason == BlockReason::UploadLimit {
+                b.reason.advice().to_string()
+            } else {
+                format!("{} {}", b.message, b.reason.advice())
+            };
+            return Some(spec(kind, b.reason.title(), text, action));
         }
         let v = view?;
         if v.status == JobStatus::AuthExpired {

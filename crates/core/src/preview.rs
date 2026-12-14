@@ -195,6 +195,8 @@ pub enum DisplayState {
     ReviewNeeded,
     Error,
     Paused,
+    /// Waiting for Google's daily upload limit to reset.
+    UploadLimit,
 }
 
 impl DisplayState {
@@ -208,6 +210,7 @@ impl DisplayState {
             DisplayState::ReviewNeeded => "Review needed",
             DisplayState::Error => "Error",
             DisplayState::Paused => "Paused",
+            DisplayState::UploadLimit => "Paused until tomorrow",
         }
     }
 
@@ -221,7 +224,7 @@ impl DisplayState {
             DisplayState::Previewing => "content-loading-symbolic",
             DisplayState::ReviewNeeded => "dialog-warning-symbolic",
             DisplayState::Error => "dialog-error-symbolic",
-            DisplayState::Paused => "media-playback-pause-symbolic",
+            DisplayState::Paused | DisplayState::UploadLimit => "media-playback-pause-symbolic",
         }
     }
 
@@ -232,9 +235,10 @@ impl DisplayState {
             DisplayState::Syncing | DisplayState::Previewing => "state-active",
             DisplayState::ReviewNeeded => "state-warning",
             DisplayState::Error => "state-error",
-            DisplayState::Checking | DisplayState::NotSynced | DisplayState::Paused => {
-                "state-neutral"
-            }
+            DisplayState::Checking
+            | DisplayState::NotSynced
+            | DisplayState::Paused
+            | DisplayState::UploadLimit => "state-neutral",
         }
     }
 
@@ -259,11 +263,15 @@ pub fn display_state(view: Option<&JobView>, previewing: bool) -> DisplayState {
     if previewing {
         return DisplayState::Previewing;
     }
+    if v.status == JobStatus::UploadLimit {
+        return DisplayState::UploadLimit;
+    }
     if v.block.is_some() || v.status == JobStatus::Blocked {
         return DisplayState::ReviewNeeded;
     }
     match v.status {
         JobStatus::Paused => DisplayState::Paused,
+        JobStatus::UploadLimit => DisplayState::UploadLimit,
         JobStatus::Error | JobStatus::AuthExpired | JobStatus::Offline | JobStatus::Retrying => {
             DisplayState::Error
         }
@@ -281,7 +289,7 @@ pub fn rollup(states: &[DisplayState]) -> (String, String) {
     let syncing = n(DisplayState::Syncing);
     let previews = n(DisplayState::Previewing);
     let attention = states.iter().filter(|s| s.needs_attention()).count();
-    let paused = n(DisplayState::Paused);
+    let paused = n(DisplayState::Paused) + n(DisplayState::UploadLimit);
     let checking = n(DisplayState::Checking);
     let folders = |k: usize| plural(k, "folder", "folders");
 

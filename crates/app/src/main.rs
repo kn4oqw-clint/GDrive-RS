@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use gdrive_sync_core::hooks::{self, ExitInfo};
 use gdrive_sync_core::rclone::RunKind;
-use gdrive_sync_core::state::{is_locked, Outcome};
+use gdrive_sync_core::state::{is_locked, BlockReason, Outcome};
 use gdrive_sync_core::{AppConfig, AppPaths};
 
 const USAGE: &str = "\
@@ -97,7 +97,13 @@ fn run_hook(args: &[String]) -> ExitCode {
         Ok(Some(post)) => {
             // Notify from the hook only when the app is not running (it notifies itself).
             if !is_locked(&paths.ui_lock_file()) {
-                if let Some(reason) = post.newly_blocked {
+                if post.newly_blocked == Some(BlockReason::UploadLimit) {
+                    notify::send_blocking(
+                        &format!("Paused until tomorrow: {job}"),
+                        BlockReason::UploadLimit.advice(),
+                        false,
+                    );
+                } else if let Some(reason) = post.newly_blocked {
                     notify::send_blocking(
                         &format!("Sync stopped: {job}"),
                         &format!("{} Open the app to review.", reason.title()),
