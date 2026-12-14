@@ -8,6 +8,7 @@
 pub mod config;
 pub mod filters;
 pub mod hooks;
+pub mod inventory;
 pub mod paths;
 pub mod preview;
 pub mod rc;
