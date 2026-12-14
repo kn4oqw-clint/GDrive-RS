@@ -36,6 +36,12 @@ pub const CSS: &str = r#"
 .dim-label { opacity: 0.72; }
 .navigation-sidebar > row:selected { background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; }
 .navigation-sidebar > row:selected .dim-label { color: inherit; opacity: 0.85; }
+.inventory-list > row { padding-top: 3px; padding-bottom: 3px; }
+.inventory-header { padding: 6px 18px 6px 62px; }
+.inventory-header label { font-weight: bold; }
+.inventory-column { font-feature-settings: "tnum"; }
+.inventory-row { margin-right: 12px; }
+.inventory-partial { font-style: italic; }
 "#;
 
 pub const STATE_CLASSES: [&str; 5] = [

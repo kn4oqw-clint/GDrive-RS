@@ -103,10 +103,12 @@ upload_limit block (so the timer skips runs) and shows "Paused until tomorrow:
 Google's daily upload limit" instead of an error. Recovery is the usual reviewed
 re-sync.
 
-Own client ID: Connected accounts shows whether each Drive remote has its own
-client_id (read from rclone config dump; only the type and whether client_id is
-set are kept). A remote's own client ID and secret are saved with rclone config
-update (config_refresh_token false), followed by a reconnect. The secret is never
+Own client ID: new Drive remotes require one. Connected accounts shows whether
+each existing Drive remote has its own client_id (read from rclone config dump;
+only the type and whether client_id is set are kept) and offers Use Own Client for
+remotes still on rclone's shared one. A remote's own client ID and secret are
+saved with rclone config update (config_refresh_token false), followed by a
+reconnect. The secret is never
 logged, and error text has it masked. It is briefly visible in the rclone process's
 arguments while the update runs.
 

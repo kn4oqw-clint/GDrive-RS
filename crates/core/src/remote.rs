@@ -168,26 +168,142 @@ pub fn find_auth_url(line: &str) -> Option<String> {
     url.contains("/auth").then_some(url)
 }
 
+/// The user's own Google OAuth client, required for every new Drive remote.
+///
+/// rclone's built-in client is shared by every rclone install, and Google rate-limits
+/// it: new sign-ins fail ("Error 403: rate_limit_exceeded") and syncs hit the shared
+/// per-minute query quota. A personal Desktop-app client from the Google Cloud
+/// console avoids both. Like the token, it is stored only in rclone's configuration,
+/// never in this app's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthClient {
+    pub id: String,
+    pub secret: String,
+}
+
+impl OAuthClient {
+    pub fn from_fields(id: &str, secret: &str) -> Result<Self> {
+        let (id, secret) = (id.trim(), secret.trim());
+        match (id.is_empty(), secret.is_empty()) {
+            (true, _) => bail!("Enter your Google OAuth client ID."),
+            (false, true) => bail!("Enter your Google OAuth client secret."),
+            (false, false) => {
+                if !id.ends_with(".apps.googleusercontent.com") || id.contains(char::is_whitespace)
+                {
+                    bail!("The client ID should look like 1234-abc.apps.googleusercontent.com (copy it from the Google Cloud console).");
+                }
+                if secret.contains(char::is_whitespace) {
+                    bail!("The client secret cannot contain spaces.");
+                }
+                Ok(Self {
+                    id: id.into(),
+                    secret: secret.into(),
+                })
+            }
+        }
+    }
+}
+
+/// Arguments for `rclone config create` of a Drive remote.
+pub fn drive_create_args(name: &str, client: &OAuthClient) -> Vec<String> {
+    vec![
+        "config".into(),
+        "create".into(),
+        name.into(),
+        "drive".into(),
+        "scope=drive".into(),
+        format!("client_id={}", client.id),
+        format!("client_secret={}", client.secret),
+        "config_is_local=true".into(),
+    ]
+}
+
+/// Arguments that point an existing Drive remote at a new OAuth client.
+/// `config_refresh_token=false` stops rclone from starting the browser flow here
+/// (verified with rclone 1.60.1); the old token stays until `reconnect` replaces
+/// it, and it no longer works with the new client.
+pub fn set_client_args(name: &str, client: &OAuthClient) -> Vec<String> {
+    vec![
+        "config".into(),
+        "update".into(),
+        name.into(),
+        format!("client_id={}", client.id),
+        format!("client_secret={}", client.secret),
+        "config_refresh_token=false".into(),
+    ]
+}
+
+/// Store a new OAuth client on an existing remote. Follow with
+/// `start_reauthorization` so the token is issued to that client.
+pub fn set_oauth_client(cfg: &AppConfig, name: &str, client: &OAuthClient) -> Result<()> {
+    validate_remote_name(name)?;
+    let mut cmd = rclone_command(cfg);
+    cmd.args(set_client_args(name, client));
+    // The output echoes the section, secret included, so it is dropped.
+    run_capture(cmd)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!(redact_secrets(&format!("{e:#}"))))
+}
+
+/// Jobs that sync with `name`, by label. A remote in use cannot be deleted.
+pub fn jobs_using_remote(cfg: &AppConfig, name: &str) -> Vec<String> {
+    cfg.jobs
+        .iter()
+        .filter(|j| j.remote == name)
+        .map(|j| j.display_label().to_string())
+        .collect()
+}
+
+/// Remove a remote from rclone's configuration (its token and client go with it).
+/// Never touches files in Drive. Refuses while a job uses the remote, and refuses
+/// names rclone does not list, because `rclone config delete` exits 0 for those.
+pub fn delete_remote(cfg: &AppConfig, name: &str) -> Result<()> {
+    validate_remote_name(name)?;
+    let users = jobs_using_remote(cfg, name);
+    if !users.is_empty() {
+        bail!(
+            "Remote \"{name}\" is used by: {}. Delete or change those jobs first.",
+            users.join(", ")
+        );
+    }
+    if !list_remotes(cfg)?.iter().any(|r| r.name == name) {
+        bail!("rclone has no remote named \"{name}\".");
+    }
+    let mut cmd = rclone_command(cfg);
+    cmd.args(["config", "delete", name]);
+    run_capture(cmd).map(|_| ())
+}
+
+/// Mask credentials in a line of rclone config output. `config create` and
+/// `reconnect` print the saved section, which includes the OAuth token and any
+/// client secret; the dialog shows that output on screen.
+pub fn redact_secrets(line: &str) -> String {
+    let trimmed = line.trim_start();
+    for key in ["token", "client_secret", "refresh_token", "access_token"] {
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            if rest.trim_start().starts_with('=') {
+                let indent = &line[..line.len() - trimmed.len()];
+                return format!("{indent}{key} = (hidden)");
+            }
+        }
+    }
+    line.to_string()
+}
+
 /// Start `rclone config create <name> drive scope=drive`. rclone opens the browser,
 /// waits on a loopback port for the OAuth redirect and stores the token in its own
-/// config. Output lines (including the auth URL) go to `on_line`.
+/// config. Output lines (including the auth URL) go to `on_line`, with secrets masked.
 pub fn start_drive_authorization(
     cfg: &AppConfig,
     name: &str,
+    client: &OAuthClient,
     on_line: impl Fn(String) + Send + Sync + 'static,
     on_exit: impl FnOnce(Option<i32>) + Send + 'static,
 ) -> Result<ProcessHandle> {
     validate_remote_name(name)?;
     let mut cmd = rclone_command(cfg);
-    cmd.args([
-        "config",
-        "create",
-        name,
-        "drive",
-        "scope=drive",
-        "config_is_local=true",
-    ]);
-    spawn_streaming(cmd, on_line, on_exit)
+    cmd.args(drive_create_args(name, client));
+    spawn_streaming(cmd, move |l| on_line(redact_secrets(&l)), on_exit)
 }
 
 /// Re-run OAuth for an existing remote (`rclone config reconnect <name>:`).
@@ -200,7 +316,7 @@ pub fn start_reauthorization(
     validate_remote_name(name)?;
     let mut cmd: Command = rclone_command(cfg);
     cmd.args(["config", "reconnect", &format!("{name}:"), "--auto-confirm"]);
-    spawn_streaming(cmd, on_line, on_exit)
+    spawn_streaming(cmd, move |l| on_line(redact_secrets(&l)), on_exit)
 }
 
 /// rclone's docs page on creating your own Google Drive client ID.
@@ -237,56 +353,6 @@ pub fn own_client_ids(cfg: &AppConfig) -> Result<Vec<(String, bool)>> {
     let mut cmd = rclone_command(cfg);
     cmd.args(["config", "dump"]);
     parse_own_client_ids(&run_capture(cmd)?)
-}
-
-/// Check a client ID and secret before saving. Messages never repeat the secret.
-pub fn validate_client_credentials(client_id: &str, client_secret: &str) -> Result<()> {
-    let id = client_id.trim();
-    if id.is_empty()
-        || id.chars().any(char::is_whitespace)
-        || !id.ends_with(".apps.googleusercontent.com")
-    {
-        bail!("The client ID should look like 1234-abc.apps.googleusercontent.com.");
-    }
-    let secret = client_secret.trim();
-    if secret.is_empty() || secret.chars().any(char::is_whitespace) {
-        bail!("Enter the client secret from the same Google Cloud credential.");
-    }
-    Ok(())
-}
-
-/// Store a remote's own client ID and secret with rclone config update, without
-/// refreshing the token; the user reconnects afterwards so a token is issued for the
-/// new client. Errors are cleaned so the secret never appears in them.
-pub fn set_own_client_id(
-    cfg: &AppConfig,
-    name: &str,
-    client_id: &str,
-    client_secret: &str,
-) -> Result<()> {
-    validate_remote_name(name)?;
-    validate_client_credentials(client_id, client_secret)?;
-    let secret = client_secret.trim();
-    let mut cmd = rclone_command(cfg);
-    cmd.args([
-        "config",
-        "update",
-        name,
-        "client_id",
-        client_id.trim(),
-        "client_secret",
-        secret,
-        "config_refresh_token",
-        "false",
-        "--non-interactive",
-    ]);
-    match run_capture(cmd) {
-        Ok(_) => Ok(()),
-        Err(e) => bail!(
-            "{}",
-            format!("{e:#}").replace(secret, "\u{2022}\u{2022}\u{2022}")
-        ),
-    }
 }
 
 pub fn validate_remote_name(name: &str) -> Result<()> {
@@ -371,6 +437,84 @@ mod tests {
     }
 
     #[test]
+    fn own_oauth_client() {
+        assert!(OAuthClient::from_fields(" ", "").is_err());
+        assert!(OAuthClient::from_fields("123-x.apps.googleusercontent.com", "").is_err());
+        assert!(OAuthClient::from_fields("", "GOCSPX-abc").is_err());
+        assert!(OAuthClient::from_fields("not-a-client-id", "GOCSPX-abc").is_err());
+        let c =
+            OAuthClient::from_fields(" 123-x.apps.googleusercontent.com ", "GOCSPX-abc\n").unwrap();
+        assert_eq!(
+            drive_create_args("work drive", &c),
+            [
+                "config",
+                "create",
+                "work drive",
+                "drive",
+                "scope=drive",
+                "client_id=123-x.apps.googleusercontent.com",
+                "client_secret=GOCSPX-abc",
+                "config_is_local=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_the_client_never_starts_oauth() {
+        let c = OAuthClient::from_fields("9-z.apps.googleusercontent.com", "GOCSPX-q").unwrap();
+        assert_eq!(
+            set_client_args("WxAlerts GDrive", &c),
+            [
+                "config",
+                "update",
+                "WxAlerts GDrive",
+                "client_id=9-z.apps.googleusercontent.com",
+                "client_secret=GOCSPX-q",
+                "config_refresh_token=false"
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_in_use_is_not_deleted() {
+        let cfg = AppConfig {
+            jobs: vec![Job {
+                id: "w".into(),
+                display_name: "WxAlerts".into(),
+                remote: "WxAlerts GDrive".into(),
+                ..Job::default()
+            }],
+            ..AppConfig::default()
+        };
+        assert_eq!(jobs_using_remote(&cfg, "WxAlerts GDrive"), ["WxAlerts"]);
+        assert!(jobs_using_remote(&cfg, "other").is_empty());
+        let err = delete_remote(&cfg, "WxAlerts GDrive")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("used by: WxAlerts"), "{err}");
+    }
+
+    #[test]
+    fn secrets_are_masked_in_output() {
+        // Shape of the section `rclone config create` prints (rclone 1.60.1).
+        assert_eq!(
+            redact_secrets("client_secret = SECRETVALUE"),
+            "client_secret = (hidden)"
+        );
+        assert_eq!(
+            redact_secrets(r#"token = {"access_token":"ya29.x","refresh_token":"1//y"}"#),
+            "token = (hidden)"
+        );
+        assert_eq!(redact_secrets("type = drive"), "type = drive");
+        assert_eq!(redact_secrets("[gdrive]"), "[gdrive]");
+        assert_eq!(redact_secrets("tokenizer = x"), "tokenizer = x");
+        assert_eq!(
+            redact_secrets("NOTICE: Log in and authorize rclone for access"),
+            "NOTICE: Log in and authorize rclone for access"
+        );
+    }
+
+    #[test]
     fn own_client_id_detection_reads_only_type_and_id() {
         let dump = r#"{
             "gdrive": {"type": "drive", "scope": "drive", "token": "{\"access_token\":\"x\"}"},
@@ -387,17 +531,6 @@ mod tests {
             ]
         );
         assert!(parse_own_client_ids("not json").is_err());
-    }
-
-    #[test]
-    fn client_credentials_are_checked_without_echoing_the_secret() {
-        assert!(validate_client_credentials("1-a.apps.googleusercontent.com", "GOCSPX-x").is_ok());
-        let e = validate_client_credentials("nope", "GOCSPX-x")
-            .unwrap_err()
-            .to_string();
-        assert!(!e.contains("GOCSPX"));
-        assert!(validate_client_credentials("1-a.apps.googleusercontent.com", " ").is_err());
-        assert!(validate_client_credentials("1 a.apps.googleusercontent.com", "x").is_err());
     }
 
     #[test]

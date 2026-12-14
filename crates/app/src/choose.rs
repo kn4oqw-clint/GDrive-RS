@@ -10,7 +10,7 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use gdrive_sync_core::filters::{FilterMatcher, FilterMode, FilterRule};
 use gdrive_sync_core::inventory::{
-    import_rules, merge_rules, mismatches, parent_of, Check, Inventory, Phase, Selection,
+    import_rules, merge_rules, mismatches, parent_of, Check, Inventory, Phase, Selection, Totals,
 };
 use gdrive_sync_core::rc::human_bytes;
 use gdrive_sync_core::Job;
@@ -78,6 +78,12 @@ impl Draft {
         self.patterns.is_excluded(path, is_dir)
     }
 
+    /// What the current choice syncs, over the files listed so far.
+    pub fn totals(&self) -> Totals {
+        self.inv
+            .totals(&self.sel, |p, d| self.left_out(p, d), |p| self.hidden(p))
+    }
+
     /// Folder listing finished on Drive (the tree is complete enough to choose from).
     pub fn folders_ready(&self) -> bool {
         matches!(self.inv.remote_dirs, Phase::Done | Phase::Missing)
@@ -116,6 +122,10 @@ fn group(n: u64) -> String {
     out
 }
 
+fn count_text(files: u64) -> String {
+    format!("{} file{}", group(files), if files == 1 { "" } else { "s" })
+}
+
 fn files_text(files: u64, bytes: u64) -> String {
     format!(
         "{} file{}, {}",
@@ -149,6 +159,8 @@ struct Inner {
     items: RefCell<Vec<gtk::glib::WeakRef<gtk::ListItem>>>,
     tree: RefCell<Option<gtk::SingleSelection>>,
     filling: Cell<bool>,
+    /// When the summary was last recounted while names were loading.
+    summed_at: Cell<Option<std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -163,7 +175,8 @@ struct Parts {
     icon: gtk::Image,
     name: gtk::Label,
     tag: gtk::Label,
-    detail: gtk::Label,
+    count: gtk::Label,
+    size: gtk::Label,
 }
 
 fn parts(item: &gtk::ListItem) -> Option<Parts> {
@@ -173,15 +186,33 @@ fn parts(item: &gtk::ListItem) -> Option<Parts> {
     let icon = check.next_sibling()?.downcast::<gtk::Image>().ok()?;
     let name = icon.next_sibling()?.downcast::<gtk::Label>().ok()?;
     let tag = name.next_sibling()?.downcast::<gtk::Label>().ok()?;
-    let detail = tag.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    let count = tag.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    let size = count.next_sibling()?.downcast::<gtk::Label>().ok()?;
     Some(Parts {
         expander,
         check,
         icon,
         name,
         tag,
-        detail,
+        count,
+        size,
     })
+}
+
+/// Column widths in characters, shared by the header and every row so they line up.
+const TAG_CHARS: i32 = 20;
+const COUNT_CHARS: i32 = 13;
+const SIZE_CHARS: i32 = 9;
+
+fn column(chars: i32, xalign: f32) -> gtk::Label {
+    let l = ui::dim_label("");
+    l.add_css_class("caption");
+    l.add_css_class("inventory-column");
+    l.set_width_chars(chars);
+    l.set_max_width_chars(chars);
+    l.set_xalign(xalign);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l
 }
 
 /// The path an item shows, and whether it is a tree row (not a search result).
@@ -276,12 +307,31 @@ impl ChoosePage {
         frame.add_css_class("card");
         frame.add_css_class("inventory-frame");
         frame.set_overflow(gtk::Overflow::Hidden);
+        let header = gtk::Box::builder().spacing(10).build();
+        header.add_css_class("inventory-header");
+        let head_name = column(0, 0.0);
+        head_name.set_label("Name");
+        head_name.set_max_width_chars(-1);
+        head_name.set_hexpand(true);
+        let head_tag = column(TAG_CHARS, 0.0);
+        head_tag.set_label("Where");
+        let head_count = column(COUNT_CHARS, 1.0);
+        head_count.set_label("Files");
+        let head_size = column(SIZE_CHARS, 1.0);
+        head_size.set_label("Size");
+        for l in [&head_name, &head_tag, &head_count, &head_size] {
+            header.append(l);
+        }
+        header.set_accessible_role(gtk::AccessibleRole::Presentation);
+        frame.append(&header);
+        frame.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         frame.append(&scroller);
 
         let note = ui::dim_label("Unchecked folders stay where they are and won\u{2019}t sync.");
         let summary = ui::label("");
         summary.set_wrap(true);
-        summary.add_css_class("caption");
+        summary.set_use_markup(true);
+        summary.add_css_class("selection-summary");
 
         let advanced = gtk::Button::with_label("Advanced Rules\u{2026}");
         advanced.add_css_class("flat");
@@ -348,6 +398,7 @@ impl ChoosePage {
             items: RefCell::new(Vec::new()),
             tree: RefCell::new(None),
             filling: Cell::new(false),
+            summed_at: Cell::new(None),
         });
 
         {
@@ -365,17 +416,17 @@ impl ChoosePage {
                     .hexpand(true)
                     .ellipsize(gtk::pango::EllipsizeMode::Middle)
                     .build();
-                let tag = ui::dim_label("");
-                tag.add_css_class("caption");
-                let detail = ui::dim_label("");
-                detail.add_css_class("caption");
-                detail.set_xalign(1.0);
+                let tag = column(TAG_CHARS, 0.0);
+                let count = column(COUNT_CHARS, 1.0);
+                let size = column(SIZE_CHARS, 1.0);
                 let row = gtk::Box::builder().spacing(10).build();
+                row.add_css_class("inventory-row");
                 row.append(&check);
                 row.append(&icon);
                 row.append(&name);
                 row.append(&tag);
-                row.append(&detail);
+                row.append(&count);
+                row.append(&size);
                 let expander = gtk::TreeExpander::new();
                 expander.set_child(Some(&row));
                 item.set_child(Some(&expander));
@@ -553,6 +604,7 @@ impl ChoosePage {
     /// Apply a loader event. Events from an older generation are ignored.
     pub fn apply(&self, id: &str, generation: u64, ev: InvEvent) {
         let inner = &self.inner;
+        let phase_changed = matches!(ev, InvEvent::Phase(..));
         let created = {
             let mut cur = inner.draft.borrow_mut();
             match cur.as_mut() {
@@ -576,6 +628,15 @@ impl ChoosePage {
             inner.insert(&created);
             inner.refresh_rows();
             inner.refresh_status();
+            // Recount the summary as names arrive, at most a few times a second; always
+            // when a listing starts or ends.
+            let due = inner
+                .summed_at
+                .get()
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
+            if phase_changed || due {
+                inner.refresh_summary();
+            }
         }
     }
 
@@ -794,6 +855,8 @@ impl Inner {
             "Stays in Drive"
         } else if left_out {
             "Left out by a rule"
+        } else if node.error.is_some() {
+            "Couldn\u{2019}t read"
         } else {
             // Say which side has it only once both sides are fully listed.
             let known = |p: &Phase| matches!(p, Phase::Done | Phase::Missing);
@@ -810,32 +873,54 @@ impl Inner {
             }
         };
         p.tag.set_label(tag);
-        p.tag.set_visible(!tag.is_empty());
+        p.tag.set_tooltip_text(node.error.as_deref());
         let inv = &d.inv;
         let files_failed = matches!(inv.remote_files, Phase::Failed(_))
             || matches!(inv.local_files, Phase::Failed(_));
-        let detail = if node.native_doc {
-            String::new()
+        let loading = !inv.files_finished();
+        let (count, size) = if node.native_doc {
+            (String::new(), String::new())
         } else if !node.is_dir {
-            human_bytes(node.size as f64)
-        } else if let Some(e) = &node.error {
-            e.clone()
+            (String::new(), human_bytes(node.size as f64))
+        } else if node.error.is_some() {
+            (String::new(), String::new())
         } else if node.files > 0 {
-            let mut t = files_text(node.files, node.bytes);
-            if !inv.files_finished() {
-                t.push_str(" so far");
-            } else if files_failed {
-                t.push_str(", maybe more");
-            }
-            t
-        } else if !inv.files_finished() {
-            "Counting\u{2026}".into()
+            (count_text(node.files), human_bytes(node.bytes as f64))
+        } else if loading {
+            ("Counting\u{2026}".into(), String::new())
         } else if files_failed {
-            "File names didn\u{2019}t load".into()
+            ("Didn\u{2019}t load".into(), String::new())
         } else {
-            "Empty".into()
+            ("Empty".into(), String::new())
         };
-        p.detail.set_label(&detail);
+        let partial = node.is_dir && node.files > 0 && (loading || files_failed);
+        p.count.set_label(&count);
+        p.count.set_tooltip_text(if !partial {
+            None
+        } else if loading {
+            Some("So far. Still counting.")
+        } else {
+            Some("Some names didn\u{2019}t load, so there may be more.")
+        });
+        p.size.set_label(&size);
+        for l in [&p.count, &p.size] {
+            if partial {
+                l.add_css_class("inventory-partial");
+            } else {
+                l.remove_css_class("inventory-partial");
+            }
+        }
+        let detail = match (count.is_empty(), size.is_empty()) {
+            (false, false) => format!("{count}, {size}"),
+            (false, true) => count.clone(),
+            (true, false) => size.clone(),
+            (true, true) => node.error.clone().unwrap_or_default(),
+        };
+        let detail = if partial && loading {
+            format!("{detail} so far")
+        } else {
+            detail
+        };
         let state = match d.sel.check(&path, node.is_dir) {
             Check::On if !left_out => "will sync",
             Check::Mixed => "partly syncs",
@@ -922,21 +1007,65 @@ impl Inner {
     fn refresh_summary(&self) {
         let d = self.draft.borrow();
         let Some(d) = d.as_ref() else { return };
-        let lines = d.sel.describe();
-        let text = if lines.is_empty() {
-            if d.sel.default_include {
-                "Everything syncs.".to_string()
-            } else {
-                "Nothing is chosen yet, so nothing syncs.".to_string()
-            }
+        let t = d.totals();
+        let inv = &d.inv;
+        let loading = !inv.files_finished();
+        let esc = |x: String| gtk::glib::markup_escape_text(&x).to_string();
+        let text = if t.files + t.excluded_files == 0 && loading {
+            "Counting files\u{2026}".to_string()
+        } else if t.files == 0 && t.excluded_files == 0 {
+            "There are no files here yet.".to_string()
         } else {
-            let mut shown: Vec<String> = lines.iter().take(4).cloned().collect();
-            if lines.len() > 4 {
-                shown.push(format!("and {} more", lines.len() - 4));
+            let mut parts = vec![format!(
+                "<b>{}</b> selected, {}",
+                esc(count_text(t.files)),
+                esc(human_bytes(t.bytes as f64))
+            )];
+            parts.push(if t.excluded_files > 0 {
+                format!(
+                    "<b>{}</b> excluded, {}",
+                    esc(count_text(t.excluded_files)),
+                    esc(human_bytes(t.excluded_bytes as f64))
+                )
+            } else {
+                "nothing excluded".to_string()
+            });
+            // Space needed here is known once Drive's names are in (or so far while
+            // they load), and never when Drive's file list failed.
+            if !matches!(inv.remote_files, Phase::Failed(_) | Phase::Waiting) {
+                parts.push(if t.download_bytes > 0 {
+                    format!(
+                        "about <b>{}</b> to download to this computer",
+                        esc(human_bytes(t.download_bytes as f64))
+                    )
+                } else if loading {
+                    "nothing to download yet".to_string()
+                } else {
+                    "nothing to download".to_string()
+                });
             }
-            shown.join(" \u{b7} ")
+            let mut line = parts.join(" \u{b7} ");
+            if loading {
+                line.push_str(" (so far)");
+            }
+            if t.native_docs > 0 {
+                line.push_str(&format!(
+                    ". {} Google Doc{} stay{} in Drive.",
+                    group(t.native_docs),
+                    if t.native_docs == 1 { "" } else { "s" },
+                    if t.native_docs == 1 { "s" } else { "" }
+                ));
+            } else {
+                line.push('.');
+            }
+            let mut c = line.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => line,
+            }
         };
-        self.summary.set_label(&text);
+        self.summary.set_markup(&text);
+        self.summed_at.set(Some(std::time::Instant::now()));
         let mut warn = Vec::new();
         if !d.exact {
             warn.push("Some existing rules can\u{2019}t be shown here exactly. Saving rewrites them to match this tree; use Advanced Rules to keep them as written.".to_string());

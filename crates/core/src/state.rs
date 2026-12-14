@@ -100,6 +100,30 @@ impl BlockReason {
         }
     }
 
+    /// Label of the button that starts `recovery_kind` (or, for an unsafe folder,
+    /// opens the job editor).
+    pub fn action_label(self) -> &'static str {
+        match self {
+            Self::TooManyDeletes => "Review Deletions\u{2026}",
+            Self::UnsafeLocalPath => "Edit Job\u{2026}",
+            _ => "Review and Re-sync\u{2026}",
+        }
+    }
+
+    /// The reviewed run to offer when a plain dry run fails with `issue`.
+    ///
+    /// A dry run started from the app does not block the job (only unit runs do), so
+    /// without this the user would see "too many deletes" and have no way to force
+    /// until a scheduled run failed the same way.
+    pub fn preview_follow_up(kind: RunKind, issue: &Issue) -> Option<(Self, RunKind)> {
+        if kind != RunKind::DryRun {
+            return None;
+        }
+        Self::from_issue(issue)
+            .filter(|b| *b != Self::UnsafeLocalPath)
+            .map(|b| (b, b.recovery_kind()))
+    }
+
     pub fn advice(self) -> &'static str {
         match self {
             Self::NeedsBaseline => "Choose what syncs, then review a preview before the first sync starts.",
@@ -342,6 +366,39 @@ pub fn is_locked(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_dry_run_offers_the_matching_review() {
+        let deletes = Issue::TooManyDeletes("too many deletes (>50%, 231 of 234)".into());
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::DryRun, &deletes),
+            Some((BlockReason::TooManyDeletes, RunKind::ForceDryRun))
+        );
+        let critical = Issue::NeedsResync("cannot find prior Path1 or Path2 listings".into());
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::DryRun, &critical),
+            Some((BlockReason::NeedsBaseline, RunKind::ResyncDryRun))
+        );
+        // A failed force or re-baseline preview must not chain into another preview.
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::ForceDryRun, &deletes),
+            None
+        );
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::ResyncDryRun, &critical),
+            None
+        );
+        // Not things a reviewed run can fix.
+        let unsafe_path = Issue::UnsafeLocalPath("on an rclone mount".into());
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::DryRun, &unsafe_path),
+            None
+        );
+        assert_eq!(
+            BlockReason::preview_follow_up(RunKind::DryRun, &Issue::Offline("dns".into())),
+            None
+        );
+    }
 
     fn store() -> (tempfile::TempDir, StateStore, AppPaths) {
         let tmp = tempfile::tempdir().unwrap();

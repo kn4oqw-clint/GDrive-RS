@@ -1,6 +1,7 @@
-//! Guided Google Drive remote setup and re-authorization. rclone runs its standard
-//! OAuth flow (browser + loopback redirect) and stores the token in its own config;
-//! the app only ever keeps the remote name.
+//! Guided Google Drive remote setup, re-authorization, OAuth client changes and
+//! removal. rclone runs its standard OAuth flow (browser + loopback redirect) and
+//! stores the token and client in its own config; the app only ever keeps the
+//! remote name.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,17 +20,28 @@ enum Event {
     Exit(Option<i32>),
 }
 
-/// `reauth = Some(name)` re-authorizes an existing remote; `None` creates a new one.
-pub fn open(
-    parent: &gtk::Window,
-    cfg: &AppConfig,
-    reauth: Option<String>,
-    tx: relm4::Sender<AppMsg>,
-) {
-    let title = if reauth.is_some() {
-        "Re-authorize Google Drive"
-    } else {
-        "Google Drive Remotes"
+/// What the window does.
+#[derive(Debug, Clone)]
+pub enum Mode {
+    /// List remotes and add a new one.
+    New,
+    /// Sign in again with the remote's current OAuth client.
+    Reauth(String),
+    /// Store a new OAuth client on the remote, then sign in with it.
+    ChangeClient(String),
+}
+
+pub fn open(parent: &gtk::Window, cfg: &AppConfig, mode: Mode, tx: relm4::Sender<AppMsg>) {
+    // `reauth` is the existing remote being worked on, if any.
+    let (reauth, change_client) = match &mode {
+        Mode::New => (None, false),
+        Mode::Reauth(n) => (Some(n.clone()), false),
+        Mode::ChangeClient(n) => (Some(n.clone()), true),
+    };
+    let title = match mode {
+        Mode::New => "Google Drive Remotes",
+        Mode::Reauth(_) => "Re-authorize Google Drive",
+        Mode::ChangeClient(_) => "Change Google OAuth Client",
     };
     let (win, _header, content) = ui::dialog_window(parent, title, 640, 620);
     let body = gtk::Box::builder()
@@ -95,34 +107,83 @@ pub fn open(
                             .subtitle(gtk::glib::markup_escape_text(&subtitle).as_str())
                             .build();
                         if r.kind == "drive" {
-                            let c = gtk::Button::builder()
-                                .label(if own_id == Some(true) {
-                                    "Change Client ID\u{2026}"
+                            let reopen = |label: &str, mode: Mode| {
+                                let b = gtk::Button::builder()
+                                    .label(label)
+                                    .valign(gtk::Align::Center)
+                                    .build();
+                                let (tx, cfg, win) = (tx2.clone(), cfg3.clone(), win2.clone());
+                                b.connect_clicked(move |_| {
+                                    win.close();
+                                    if let Some(parent) = win.transient_for() {
+                                        open(&parent, &cfg, mode.clone(), tx.clone());
+                                    }
+                                });
+                                b
+                            };
+                            row.add_suffix(&reopen("Re-authorize", Mode::Reauth(r.name.clone())));
+                            // A remote on rclone's shared client gets the same flow,
+                            // worded as switching to an own client.
+                            row.add_suffix(&reopen(
+                                if own_id == Some(false) {
+                                    "Use Own Client\u{2026}"
                                 } else {
-                                    "Use Own Client ID\u{2026}"
-                                })
-                                .valign(gtk::Align::Center)
-                                .build();
-                            let (tx, cfg, win, name) =
-                                (tx2.clone(), cfg3.clone(), win2.clone(), r.name.clone());
-                            c.connect_clicked(move |_| {
-                                client_id_dialog(&win, &cfg, &name, tx.clone());
-                            });
-                            row.add_suffix(&c);
-                            let b = gtk::Button::builder()
-                                .label("Re-authorize")
-                                .valign(gtk::Align::Center)
-                                .build();
-                            let (tx, cfg, win, name) =
-                                (tx2.clone(), cfg3.clone(), win2.clone(), r.name.clone());
-                            b.connect_clicked(move |_| {
-                                win.close();
-                                if let Some(parent) = win.transient_for() {
-                                    open(&parent, &cfg, Some(name.clone()), tx.clone());
-                                }
-                            });
-                            row.add_suffix(&b);
+                                    "Change Client\u{2026}"
+                                },
+                                Mode::ChangeClient(r.name.clone()),
+                            ));
                         }
+                        let del = gtk::Button::builder()
+                            .icon_name("user-trash-symbolic")
+                            .tooltip_text("Delete remote")
+                            .valign(gtk::Align::Center)
+                            .build();
+                        del.add_css_class("flat");
+                        let users = remote::jobs_using_remote(&cfg3, &r.name);
+                        if !users.is_empty() {
+                            del.set_sensitive(false);
+                            del.set_tooltip_text(Some(&format!(
+                                "Used by {}; delete or change those jobs first",
+                                users.join(", ")
+                            )));
+                        }
+                        {
+                            let (tx, cfg, win, name) =
+                                (tx2.clone(), cfg3.clone(), win2.clone(), r.name.clone());
+                            del.connect_clicked(move |_| {
+                                let (tx, cfg, win2, name2) =
+                                    (tx.clone(), cfg.clone(), win.clone(), name.clone());
+                                ui::confirm(
+                                    &win,
+                                    &format!("Delete remote \"{name}\"?"),
+                                    "It is removed from rclone's configuration, with its sign-in token and OAuth client. No files are deleted, locally or on Google Drive.",
+                                    "Delete Remote",
+                                    true,
+                                    move || {
+                                        let (c, n) = (cfg.clone(), name2.clone());
+                                        let (tx, cfg, win) = (tx.clone(), cfg.clone(), win2.clone());
+                                        ui::run_blocking(
+                                            move || remote::delete_remote(&c, &n),
+                                            move |r| match r {
+                                                Ok(()) => {
+                                                    // Reopen to refresh the list.
+                                                    win.close();
+                                                    if let Some(parent) = win.transient_for() {
+                                                        open(&parent, &cfg, Mode::New, tx);
+                                                    }
+                                                }
+                                                Err(e) => ui::error_dialog(
+                                                    &win,
+                                                    "Could not delete the remote",
+                                                    &format!("{e:#}"),
+                                                ),
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        row.add_suffix(&del);
                         list.append(&row);
                     }
                 }
@@ -133,7 +194,9 @@ pub fn open(
         body.append(&ui::heading("Add a Google Drive remote"));
     }
 
-    let explain = ui::label(if reauth.is_some() {
+    let explain = ui::label(if change_client {
+        "Enter the new client's ID and secret, then authorize. rclone stores them on this remote, and your browser opens to sign in again, because Google tokens only work with the client that issued them. Until that sign-in completes, syncs with this remote fail."
+    } else if reauth.is_some() {
         "Your browser opens for Google sign-in. After you allow access, rclone stores the new token in its own configuration."
     } else {
         "Choose a name, then authorize. Your browser opens for Google sign-in; rclone waits for the confirmation and stores the token in its own configuration (never in this app's settings). The remote gets full Drive access (scope \"drive\"), which two-way sync needs."
@@ -147,6 +210,21 @@ pub fn open(
     let name_group = adw::PreferencesGroup::new();
     name_group.add(&name_row);
     body.append(&name_group);
+
+    // Required for new remotes: rclone's shared OAuth client is rate-limited by Google.
+    let client_id_row = adw::EntryRow::builder().title("Client ID").build();
+    let client_secret_row = adw::PasswordEntryRow::builder()
+        .title("Client secret")
+        .build();
+    if reauth.is_none() || change_client {
+        let client_group = adw::PreferencesGroup::builder()
+            .title("Google OAuth client (required)")
+            .description("Create a Desktop app OAuth client in the Google Cloud console, with the Google Drive API enabled and the consent screen published. rclone's shared client is rate-limited by Google, so your own is required. Both values are stored only in rclone's configuration.")
+            .build();
+        client_group.add(&client_id_row);
+        client_group.add(&client_secret_row);
+        body.append(&client_group);
+    }
 
     let start = gtk::Button::builder()
         .label("Authorize in Browser")
@@ -210,6 +288,20 @@ pub fn open(
                 status.set_label(&e.to_string());
                 return;
             }
+            let client = if reauth.is_none() || change_client {
+                match remote::OAuthClient::from_fields(
+                    &client_id_row.text(),
+                    &client_secret_row.text(),
+                ) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        status.set_label(&e.to_string());
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let (etx, erx) = async_channel::unbounded::<Event>();
             let etx2 = etx.clone();
             let on_line = move |l: String| {
@@ -218,9 +310,19 @@ pub fn open(
             let on_exit = move |c| {
                 let _ = etx2.send_blocking(Event::Exit(c));
             };
-            let spawned = match &reauth {
-                Some(_) => remote::start_reauthorization(&cfg, &name, on_line, on_exit),
-                None => remote::start_drive_authorization(&cfg, &name, on_line, on_exit),
+            if let (true, Some(c)) = (change_client, &client) {
+                if let Err(e) = remote::set_oauth_client(&cfg, &name, c) {
+                    status.set_label(&format!("Could not store the new client: {e:#}"));
+                    return;
+                }
+            }
+            let spawned = match (&reauth, &client) {
+                (Some(_), _) | (None, None) => {
+                    remote::start_reauthorization(&cfg, &name, on_line, on_exit)
+                }
+                (None, Some(client)) => {
+                    remote::start_drive_authorization(&cfg, &name, client, on_line, on_exit)
+                }
             };
             match spawned {
                 Ok(h) => *handle.borrow_mut() = Some(h),
@@ -285,90 +387,5 @@ pub fn open(
             });
         });
     }
-    win.present();
-}
-
-/// Set a Drive remote's own OAuth client ID and secret, then reconnect so Google
-/// issues a token for that client. The secret field is masked and the secret is
-/// never logged or shown again.
-fn client_id_dialog(parent: &adw::Window, cfg: &AppConfig, name: &str, tx: relm4::Sender<AppMsg>) {
-    let (win, header, content) = ui::dialog_window(parent, "Own Google Client ID", 520, 420);
-    let save = gtk::Button::with_label("Save and Reconnect");
-    save.add_css_class("suggested-action");
-    header.pack_end(&save);
-    let body = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_start(18)
-        .margin_end(18)
-        .margin_top(18)
-        .margin_bottom(18)
-        .build();
-    let intro = ui::label(&format!(
-        "Paste the OAuth client ID and secret you created in Google Cloud for \u{201c}{name}\u{201d}. After saving, your browser opens to reconnect the account."
-    ));
-    intro.set_wrap(true);
-    body.append(&intro);
-    body.append(
-        &gtk::LinkButton::builder()
-            .label("How to make your own client ID")
-            .uri(remote::OWN_CLIENT_ID_DOCS)
-            .halign(gtk::Align::Start)
-            .build(),
-    );
-    let id_row = adw::EntryRow::builder().title("Client ID").build();
-    let secret_row = adw::PasswordEntryRow::builder()
-        .title("Client secret")
-        .build();
-    let group = adw::PreferencesGroup::new();
-    group.add(&id_row);
-    group.add(&secret_row);
-    body.append(&group);
-    let error = ui::label("");
-    error.add_css_class("error");
-    error.set_wrap(true);
-    error.set_visible(false);
-    body.append(&error);
-    content.append(&body);
-    let (cfg, name, parent) = (cfg.clone(), name.to_string(), parent.clone());
-    let win2 = win.clone();
-    save.connect_clicked(move |b| {
-        let id = id_row.text().to_string();
-        let secret = secret_row.text().to_string();
-        if let Err(e) = remote::validate_client_credentials(&id, &secret) {
-            error.set_label(&format!("{e:#}"));
-            error.set_visible(true);
-            return;
-        }
-        b.set_sensitive(false);
-        let (cfg2, name2) = (cfg.clone(), name.clone());
-        let (cfg3, name3, tx, win, parent, error, b) = (
-            cfg.clone(),
-            name.clone(),
-            tx.clone(),
-            win2.clone(),
-            parent.clone(),
-            error.clone(),
-            b.clone(),
-        );
-        ui::run_blocking(
-            move || remote::set_own_client_id(&cfg2, &name2, &id, &secret),
-            move |r| match r {
-                Ok(()) => {
-                    win.close();
-                    let top = parent.transient_for();
-                    parent.close();
-                    if let Some(top) = top {
-                        open(&top, &cfg3, Some(name3), tx);
-                    }
-                }
-                Err(e) => {
-                    error.set_label(&format!("Could not save the client ID: {e:#}"));
-                    error.set_visible(true);
-                    b.set_sensitive(true);
-                }
-            },
-        );
-    });
     win.present();
 }
