@@ -634,6 +634,15 @@ impl App {
         self.refresh_review(id);
     }
 
+    /// A finished preview that still matches the job's inputs and can be reviewed.
+    fn preview_ready(&self, id: &str) -> bool {
+        self.previews.get(id).is_some_and(|t| {
+            !t.is_active()
+                && matches!(t.state, TaskState::Ready(_))
+                && self.cfg.job(id).map(input_revision) == Some(t.revision)
+        })
+    }
+
     fn open_review(&mut self, id: &str, parent: &gtk::Window, sender: &ComponentSender<Self>) {
         if !self.review_windows.contains_key(id) {
             let w = ReviewWindow::new(parent, id, sender.input_sender().clone());
@@ -1129,6 +1138,14 @@ impl App {
                 let Some(id) = self.selected.clone() else {
                     return;
                 };
+                if self.previews.is_previewing(&id) {
+                    sender.input(AppMsg::CancelPreview(id));
+                    return;
+                }
+                if self.preview_ready(&id) {
+                    self.open_review(&id, window, sender);
+                    return;
+                }
                 let view = self.views.get(&id);
                 if let Some(b) = self.store().blocked(&id) {
                     if b.reason == BlockReason::UnsafeLocalPath {
@@ -1412,6 +1429,7 @@ impl App {
         let view = self.views.get(&job.id);
         let paused = self.store().is_paused(&job.id);
         let previewing = self.previews.is_previewing(&job.id);
+        let preview_ready = self.preview_ready(&job.id);
         d.title.set_label(job.display_label());
         d.subtitle.set_label(&format!(
             "{}  \u{21c4}  {}",
@@ -1429,6 +1447,10 @@ impl App {
                     .map(|t| t.progress_text())
                     .unwrap_or_else(|| v.detail.clone()),
             ),
+            Some(_) if preview_ready => (
+                "Preview ready".to_string(),
+                "Review it to see what will change. Nothing changes until you confirm.".to_string(),
+            ),
             Some(v) => (v.headline.clone(), v.detail.clone()),
             None => ("Checking status\u{2026}".into(), String::new()),
         };
@@ -1443,17 +1465,41 @@ impl App {
         // While a run is in progress (typically the initial sync or a re-baseline that
         // will lift the block), show its progress instead of the block banner.
         let block_banner = block.as_ref().filter(|_| !view.is_some_and(|v| v.running));
-        let alert: Option<(String, String, &str, bool)> = if let Some(b) = block_banner {
+        // A running or ready preview replaces the block banner and its competing
+        // actions. The block itself stays in place until the reviewed run lifts it.
+        let alert: Option<(String, String, &str, bool)> = if previewing {
+            Some((
+                "Preview running".into(),
+                "You can keep using the app. You will be told when the preview is ready.".into(),
+                "Cancel Preview",
+                false,
+            ))
+        } else if preview_ready {
+            let sentence = self
+                .previews
+                .get(&job.id)
+                .and_then(|t| match &t.state {
+                    TaskState::Ready(r) => Some(r.summary.sentence()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Some(("Preview ready".into(), sentence, "Review\u{2026}", false))
+        } else if let Some(b) = block_banner {
             let button = match b.reason {
                 BlockReason::TooManyDeletes => "Review Deletions...",
                 BlockReason::UnsafeLocalPath => "Edit Job...",
                 _ => "Review and Re-baseline...",
             };
+            // A pending first or post-filter review is a decision, not a failure.
+            let failure = !matches!(
+                b.reason,
+                BlockReason::NeedsBaseline | BlockReason::FiltersChanged
+            );
             Some((
                 b.reason.title().to_string(),
                 format!("{}\n\n{}", b.message, b.reason.advice()),
                 button,
-                true,
+                failure,
             ))
         } else if view.is_some_and(|v| v.status == JobStatus::AuthExpired) {
             Some((
@@ -1483,6 +1529,12 @@ impl App {
             d.alert_title.set_label(&title);
             d.alert_text.set_label(&text);
             d.alert_button.set_label(button);
+            // Cancelling is not the suggested next step; reviewing is.
+            if previewing {
+                d.alert_button.remove_css_class("suggested-action");
+            } else {
+                d.alert_button.add_css_class("suggested-action");
+            }
             if error {
                 d.alert.add_css_class("error");
             } else {
@@ -1580,6 +1632,10 @@ impl App {
             "Sync this folder now"
         }));
         d.dry_btn.set_sensitive(!running);
+        // Hide the whole FlowBox cell so no gap is left behind.
+        if let Some(cell) = d.dry_btn.parent() {
+            cell.set_visible(!previewing && !preview_ready);
+        }
         if paused {
             d.pause_btn
                 .set_content("Resume", "media-playback-start-symbolic");
