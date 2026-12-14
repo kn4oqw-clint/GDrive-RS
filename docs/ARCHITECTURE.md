@@ -72,6 +72,44 @@ semantics (anchoring, `*`, `**`, `?`, classes, `{a,b}`, first match wins, direct
 matching with a trailing `/`) so the watcher and the exclusion browser agree with
 rclone. The watcher does not even place inotify watches on excluded directories.
 
+## Transfer speed
+
+Each job has a speed profile (Edit Job, Advanced, Transfer speed). It becomes rclone
+flags in core/src/perf.rs, placed before the user's Additional rclone flags. A flag
+the user sets is left out of the profile, so the user's value always wins.
+
+| Profile | First sync and re-sync (--resync, and its preview) | Routine runs |
+|---|---|---|
+| Balanced (default) | --transfers=8 --checkers=16 --fast-list --drive-chunk-size=64M --order-by=size,ascending | --transfers=4 --checkers=8 --fast-list |
+| Fast first sync | --transfers=16 --checkers=16 --fast-list --drive-chunk-size=64M --order-by=size,ascending | as Balanced |
+| Gentle | --transfers=2 --checkers=4 | as first sync |
+
+Every profile adds --drive-stop-on-upload-limit. --tpslimit and
+--drive-pacer-min-sleep stay at rclone's defaults. The copy step that runs before
+each --resync gets the same first-sync flags. All flags were checked with rclone
+1.60 bisync and copy, the version in CI.
+
+Memory: rclone holds one upload chunk per transfer, so Drive uploads can buffer
+chunk size x transfers. The chunk size is halved until that product is at most
+1 GiB (never below rclone's 8 MiB default), using the user's --transfers when they
+set one. --fast-list keeps the whole remote listing in memory (roughly 1 KB per
+object) in exchange for far fewer Drive API calls.
+
+Daily upload limit: Google allows about 750 GB of uploads a day. With
+--drive-stop-on-upload-limit rclone logs "Received upload limit error" (403 "User
+rate limit exceeded.", userRateLimitExceeded) and stops; bisync then aborts and
+needs a re-sync. The run log is classified as UploadLimit, the job gets an
+upload_limit block (so the timer skips runs) and shows "Paused until tomorrow:
+Google's daily upload limit" instead of an error. Recovery is the usual reviewed
+re-sync.
+
+Own client ID: Connected accounts shows whether each Drive remote has its own
+client_id (read from rclone config dump; only the type and whether client_id is
+set are kept). A remote's own client ID and secret are saved with rclone config
+update (config_refresh_token false), followed by a reconnect. The secret is never
+logged, and error text has it masked. It is briefly visible in the rclone process's
+arguments while the update runs.
+
 ## Deviations from docs/SPEC.md
 
 | Spec | Implementation | Why |
