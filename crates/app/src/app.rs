@@ -2395,13 +2395,18 @@ impl Component for App {
         leaflet.append(&divider).set_navigatable(false);
         leaflet.append(&content_box);
         {
-            let (sh, ch, back) = (
+            let (sh, ch, back, cb) = (
                 sidebar_header.clone(),
                 content_header.clone(),
                 back_btn.clone(),
+                content_box.clone(),
             );
             leaflet.connect_folded_notify(move |l| {
                 let folded = l.is_folded();
+                if folded {
+                    // Keep the page that was open instead of falling back to the list.
+                    l.set_visible_child(&cb);
+                }
                 sh.set_show_end_title_buttons(folded);
                 ch.set_show_start_title_buttons(!folded);
                 back.set_visible(folded);
