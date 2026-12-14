@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Local};
 
 use crate::config::{GlobalSettings, Job};
 use crate::rc::{Stats, TransferredItem};
+use crate::rclone::RunKind;
 use crate::runlog::Issue;
 use crate::state::{Block, JobState, Outcome};
 use crate::units::UnitProps;
@@ -32,7 +33,7 @@ impl JobStatus {
     pub fn label(self) -> &'static str {
         match self {
             JobStatus::Idle => "Idle",
-            JobStatus::Syncing => "Syncing",
+            JobStatus::Syncing => "Synchronizing",
             JobStatus::Paused => "Paused",
             JobStatus::Offline => "Offline",
             JobStatus::Retrying => "Retrying",
@@ -323,16 +324,17 @@ impl Watchdog {
         mem.initialized = true;
 
         let last_issue = st.last_issue.clone();
-        let (status, headline, detail) = if let Some(b) = &obs.block {
-            (
-                JobStatus::Blocked,
-                b.reason.title().to_string(),
-                b.message.clone(),
-            )
-        } else if running {
+        // A run in progress wins over a block: the initial sync and re-baselines run
+        // while the job is still blocked (the block lifts when they succeed), and the
+        // user should see them working, not "Initial sync not done yet".
+        let (status, headline, detail) = if running {
             let headline = match st.current_run_kind {
-                Some(k) if manual_running => format!("{} in progress", k.label()),
-                _ => "Syncing".to_string(),
+                Some(RunKind::Resync) if manual_running && !st.baseline_established => {
+                    "Synchronizing: initial sync".to_string()
+                }
+                Some(RunKind::Resync) if manual_running => "Synchronizing: re-baseline".to_string(),
+                Some(RunKind::Force) if manual_running => "Synchronizing: forced sync".to_string(),
+                _ => "Synchronizing".to_string(),
             };
             let detail = match &obs.stats {
                 Some(s) => format!(
@@ -351,6 +353,12 @@ impl Watchdog {
                     headline
                 },
                 detail,
+            )
+        } else if let Some(b) = &obs.block {
+            (
+                JobStatus::Blocked,
+                b.reason.title().to_string(),
+                b.message.clone(),
             )
         } else if obs.paused {
             (
@@ -410,7 +418,6 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rclone::RunKind;
     use crate::state::{BlockReason, RunRecord};
 
     fn job() -> Job {
@@ -490,6 +497,37 @@ mod tests {
         let (v, _) = w.evaluate(&job(), &GlobalSettings::default(), obs, Local::now());
         assert_eq!(v.status, JobStatus::Retrying);
         assert!(!v.running);
+    }
+
+    #[test]
+    fn running_initial_sync_shows_synchronizing_not_the_block() {
+        let mut w = Watchdog::default();
+        let block = Block {
+            reason: BlockReason::NeedsBaseline,
+            message: "New job".into(),
+            since: Local::now(),
+        };
+        let state = JobState {
+            current_run_kind: Some(RunKind::Resync),
+            ..Default::default()
+        };
+        let obs = Observation {
+            manual: props(&[
+                ("ActiveState", "active"),
+                ("SubState", "running"),
+                ("LoadState", "loaded"),
+            ]),
+            block: Some(block),
+            state,
+            ..Default::default()
+        };
+        let (v, _) = w.evaluate(&job(), &GlobalSettings::default(), obs, Local::now());
+        assert_eq!(v.status, JobStatus::Syncing);
+        assert_eq!(v.headline, "Synchronizing: initial sync");
+        assert!(
+            v.block.is_some(),
+            "the block is kept so the dashboard can still show it later"
+        );
     }
 
     #[test]

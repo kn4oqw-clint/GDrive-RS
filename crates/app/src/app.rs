@@ -979,7 +979,10 @@ impl App {
 
         // Alert box with the one action that resolves the current problem.
         let block = view.and_then(|v| v.block.clone());
-        let alert: Option<(String, String, &str, bool)> = if let Some(b) = &block {
+        // While a run is in progress (typically the initial sync or a re-baseline that
+        // will lift the block), show its progress instead of the block banner.
+        let block_banner = block.as_ref().filter(|_| !view.is_some_and(|v| v.running));
+        let alert: Option<(String, String, &str, bool)> = if let Some(b) = block_banner {
             let button = match b.reason {
                 BlockReason::TooManyDeletes => "Review Deletions...",
                 BlockReason::UnsafeLocalPath => "Edit Job...",
@@ -1032,10 +1035,10 @@ impl App {
             .set_label(&format_time(view.and_then(|v| v.last_success)));
         d.f_next.set_label(&if paused {
             "Paused".to_string()
-        } else if block.is_some() {
-            "Waiting for review".to_string()
         } else if running {
             "Running now".to_string()
+        } else if block.is_some() {
+            "Waiting for review".to_string()
         } else {
             match view.and_then(|v| v.next_run) {
                 Some(t) => format_time(Some(t)),
