@@ -1189,13 +1189,19 @@ impl App {
                     Err(e) => error_toast(widgets, "Could not apply settings", &e),
                 }
             }
-            AppMsg::ManageRemotes => {
-                dialogs::remote_setup::open(window, &self.cfg, None, sender.input_sender().clone())
-            }
+            AppMsg::ManageRemotes => dialogs::remote_setup::open(
+                window,
+                &self.cfg,
+                dialogs::remote_setup::Mode::New,
+                sender.input_sender().clone(),
+            ),
             AppMsg::Reauthorize(remote) => dialogs::remote_setup::open(
                 window,
                 &self.cfg,
-                remote,
+                remote.map_or(
+                    dialogs::remote_setup::Mode::New,
+                    dialogs::remote_setup::Mode::Reauth,
+                ),
                 sender.input_sender().clone(),
             ),
             AppMsg::RemoteAuthorized(name) => {
@@ -1485,11 +1491,7 @@ impl App {
                 .unwrap_or_default();
             Some(("Preview ready".into(), sentence, "Review\u{2026}", false))
         } else if let Some(b) = block_banner {
-            let button = match b.reason {
-                BlockReason::TooManyDeletes => "Review Deletions...",
-                BlockReason::UnsafeLocalPath => "Edit Job...",
-                _ => "Review and Re-baseline...",
-            };
+            let button = b.reason.action_label();
             // A pending first or post-filter review is a decision, not a failure.
             let failure = !matches!(
                 b.reason,

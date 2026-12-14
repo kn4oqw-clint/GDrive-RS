@@ -19,6 +19,7 @@ use gdrive_sync_core::remote;
 use gdrive_sync_core::runlog::{
     analyze_run, dry_run_copies, merge_resync_plan, planned_changes, Issue, PlannedChange,
 };
+use gdrive_sync_core::state::BlockReason;
 use gdrive_sync_core::{AppPaths, LOCKED_EXIT_CODE};
 use relm4::gtk;
 
@@ -33,6 +34,10 @@ pub enum RunFailure {
     Offline,
     /// Anything else, as one plain sentence.
     Failed(String),
+    /// A plain preview hit a problem that a reviewed run resolves (too many
+    /// deletes, lost listings): the sentence, and the block reason whose review
+    /// to offer.
+    NeedsReview(String, BlockReason),
 }
 
 #[derive(Debug)]
@@ -58,9 +63,17 @@ pub struct PreviewResult {
 #[derive(Debug, Clone)]
 pub enum TaskState {
     Running(PreviewPhase),
-    WaitingForLock { attempt: usize, retry_at: Instant },
+    WaitingForLock {
+        attempt: usize,
+        retry_at: Instant,
+    },
     Ready(Rc<PreviewResult>),
-    Failed { message: String, offline: bool },
+    Failed {
+        message: String,
+        offline: bool,
+        /// The reviewed run to offer instead (see BlockReason::preview_follow_up).
+        follow_up: Option<BlockReason>,
+    },
 }
 
 pub struct PreviewTask {
@@ -218,6 +231,7 @@ impl PreviewManager {
                 task.state = TaskState::Failed {
                     message: message.clone(),
                     offline: false,
+                    follow_up: None,
                 };
                 Some(Notice::Failed(job_id.to_string(), message))
             }
@@ -245,14 +259,16 @@ impl PreviewManager {
                 self.locked(&ev.job_id, ev.generation, attempt)
             }
             PreviewEventKind::Done(Err(f)) => {
-                let (message, offline) = match f {
-                    RunFailure::Offline => ("Couldn't reach Google Drive.".to_string(), true),
-                    RunFailure::Failed(m) => (m, false),
+                let (message, offline, follow_up) = match f {
+                    RunFailure::Offline => ("Couldn't reach Google Drive.".to_string(), true, None),
+                    RunFailure::Failed(m) => (m, false, None),
+                    RunFailure::NeedsReview(m, reason) => (m, false, Some(reason)),
                     RunFailure::Locked => unreachable!(),
                 };
                 task.state = TaskState::Failed {
                     message: message.clone(),
                     offline,
+                    follow_up,
                 };
                 Some(Notice::Failed(ev.job_id, message))
             }
@@ -366,7 +382,7 @@ impl RunCtx {
             }
             if code != Some(0) {
                 self.record(&lines, code);
-                return Err(classify(&lines, code));
+                return Err(classify(self.kind, &lines, code));
             }
             newer_on_drive = dry_run_copies(&lines.join(
                 "
@@ -399,7 +415,7 @@ impl RunCtx {
             return Err(gone());
         }
         if code != Some(0) {
-            return Err(classify(&lines, code));
+            return Err(classify(self.kind, &lines, code));
         }
         let mut changes = planned_changes(&lines.join(
             "
@@ -478,11 +494,29 @@ impl RunCtx {
     }
 }
 
-fn classify(lines: &[String], code: Option<i32>) -> RunFailure {
+fn classify(kind: RunKind, lines: &[String], code: Option<i32>) -> RunFailure {
     if code == Some(LOCKED_EXIT_CODE) {
         return RunFailure::Locked;
     }
     let analysis = analyze_run(&lines.iter().map(String::as_str).collect::<Vec<_>>(), code);
+    // A plain preview does not block the job (only scheduled runs do), so offer the
+    // reviewed run that resolves the problem instead of waiting for a scheduled
+    // run to block the job first.
+    if let Some((reason, _)) = analysis
+        .issue
+        .as_ref()
+        .and_then(|i| BlockReason::preview_follow_up(kind, i))
+    {
+        let i = analysis.issue.as_ref().expect("checked above");
+        return RunFailure::NeedsReview(
+            format!(
+                "The preview couldn't finish ({}), so the real run is not offered. {}",
+                i.title().to_lowercase(),
+                reason.advice()
+            ),
+            reason,
+        );
+    }
     match analysis.issue {
         Some(Issue::Offline(_)) => RunFailure::Offline,
         Some(Issue::AuthExpired(_)) => RunFailure::Failed(
@@ -499,5 +533,6 @@ fn classify(lines: &[String], code: Option<i32>) -> RunFailure {
 }
 
 fn classify_text(text: &str) -> RunFailure {
-    classify(&[text.to_string()], Some(1))
+    // Setup steps (check files, the copy step) never offer a follow-up review.
+    classify(RunKind::ResyncDryRun, &[text.to_string()], Some(1))
 }
