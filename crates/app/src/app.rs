@@ -232,6 +232,8 @@ struct Dashboard {
     menu: JobMenu,
     banner: Banner,
     status_icon: gtk::Image,
+    card_actions: gtk::Box,
+    card_action: gtk::Button,
     headline: gtk::Label,
     detail: gtk::Label,
     progress: gtk::ProgressBar,
@@ -254,7 +256,6 @@ struct Dashboard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BannerKind {
-    Info,
     Warning,
     Error,
 }
@@ -278,6 +279,15 @@ struct Banner {
 
 impl Banner {
     fn new(tx: &relm4::Sender<AppMsg>) -> Self {
+        Self::build(tx, false)
+    }
+
+    /// About two lines: the title and one sentence, with the buttons beside them.
+    fn compact(tx: &relm4::Sender<AppMsg>) -> Self {
+        Self::build(tx, true)
+    }
+
+    fn build(tx: &relm4::Sender<AppMsg>, compact: bool) -> Self {
         let id = Rc::new(RefCell::new(String::new()));
         let icon = gtk::Image::builder().valign(gtk::Align::Start).build();
         let title = ui::heading("");
@@ -299,15 +309,22 @@ impl Banner {
         buttons.add_css_class("banner-actions");
         buttons.append(&action);
         buttons.append(&log);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, if compact { 2 } else { 4 });
         body.set_hexpand(true);
         body.append(&title);
         body.append(&text);
-        body.append(&buttons);
         let bx = gtk::Box::builder().spacing(12).visible(false).build();
         bx.add_css_class("alert-box");
         bx.append(&icon);
         bx.append(&body);
+        if compact {
+            bx.add_css_class("compact");
+            icon.set_valign(gtk::Align::Center);
+            buttons.set_valign(gtk::Align::Center);
+            bx.append(&buttons);
+        } else {
+            body.append(&buttons);
+        }
         Banner {
             bx,
             icon,
@@ -333,7 +350,6 @@ impl Banner {
             self.action.set_label(a);
         }
         let (icon, class) = match s.kind {
-            BannerKind::Info => ("dialog-information-symbolic", "info"),
             BannerKind::Warning => ("dialog-warning-symbolic", "warning"),
             BannerKind::Error => ("dialog-error-symbolic", "error"),
         };
@@ -548,6 +564,16 @@ fn failure_sentence(view: Option<&JobView>) -> String {
         }
         Some(JobStatus::Retrying) => "It tries again shortly.".into(),
         _ => "The last sync failed. View Log has the details.".into(),
+    }
+}
+
+/// The overview banner's one short sentence about what happens next.
+fn retry_sentence(view: Option<&JobView>, paused: bool) -> String {
+    match view {
+        _ if paused => "Paused. Resume it to try again.".into(),
+        Some(v) if v.status == JobStatus::Retrying => "Will retry automatically.".into(),
+        Some(v) if v.timer_enabled => "Will retry automatically.".into(),
+        _ => "Retry when you are ready.".into(),
     }
 }
 
@@ -1811,6 +1837,8 @@ impl App {
                     _ => state.label().to_string(),
                 };
                 r.set_trail(&trail);
+                // Adaptive: beside the name when the list is wide enough.
+                r.set_wide(w.ov.list.width() >= 560);
                 if let Some(p) = &r.progress {
                     let stats = view.filter(|v| v.running).and_then(|v| v.stats.as_ref());
                     p.set_visible(state == DisplayState::Syncing);
@@ -1974,25 +2002,12 @@ impl App {
             .iter()
             .filter(|j| self.state_of(&j.id) == DisplayState::Error)
             .collect();
-        let attention = self
-            .cfg
-            .jobs
-            .iter()
-            .filter(|j| self.state_of(&j.id).needs_attention())
-            .count();
         match failing.first() {
             Some(job) => {
                 let view = self.views.get(&job.id);
                 let act = row_action(view, false, false);
-                let mut text = failure_sentence(view);
-                let more = attention.saturating_sub(1);
-                if more > 0 {
-                    text.push_str(&format!(
-                        " {more} more folder{} need{} attention; see the list below.",
-                        if more == 1 { "" } else { "s" },
-                        if more == 1 { "s" } else { "" }
-                    ));
-                }
+                let paused = self.store().is_paused(&job.id);
+                let text = retry_sentence(view, paused);
                 w.ov.banner.show(
                     &job.id,
                     Some(BannerSpec {
@@ -2046,6 +2061,10 @@ impl App {
         let banner = self.job_banner(job, view, block.as_ref(), previewing, preview_ready);
         let watch = self.watch_text(job);
         let preview_text = self.previews.get(&id).map(|t| t.progress_text());
+        let preview_sentence = self.previews.get(&id).and_then(|t| match &t.state {
+            TaskState::Ready(r) => Some(r.summary.sentence()),
+            _ => None,
+        });
         let d = &mut w.d;
 
         // Header: name, paths, Sync Now and the job menu.
@@ -2070,11 +2089,17 @@ impl App {
             Some(v) if v.running => (v.headline.clone(), v.detail.clone()),
             _ if previewing => (
                 "Previewing changes".to_string(),
-                preview_text.unwrap_or_default(),
+                format!(
+                    "{}\nYou can keep using the app. Nothing syncs until you review it.",
+                    preview_text.unwrap_or_default()
+                ),
             ),
             _ if preview_ready => (
                 "Preview ready".to_string(),
-                "Review it to see what will change. Nothing changes until you confirm.".to_string(),
+                format!(
+                    "{} Nothing changes until you confirm.",
+                    preview_sentence.unwrap_or_default()
+                ),
             ),
             // The banner explains blocks and failures; the card says what that means
             // for syncing, without repeating it or showing rclone's wording.
@@ -2092,6 +2117,16 @@ impl App {
             Some(v) => (v.headline.clone(), v.detail.clone()),
             None => ("Checking status\u{2026}".into(), String::new()),
         };
+        let running_now = view.is_some_and(|v| v.running);
+        d.card_actions
+            .set_visible(!running_now && (previewing || preview_ready));
+        if previewing {
+            d.card_action.set_label("Cancel Preview");
+            d.card_action.remove_css_class("suggested-action");
+        } else if preview_ready {
+            d.card_action.set_label("Review\u{2026}");
+            d.card_action.add_css_class("suggested-action");
+        }
         d.status_icon.set_icon_name(Some(state.icon_name()));
         ui::set_state_class(&d.status_icon, state.css_class());
         d.headline.set_label(&headline);
@@ -2240,29 +2275,9 @@ impl App {
             text,
             action: (!action.is_empty()).then(|| action.to_string()),
         };
-        if previewing {
-            return Some(spec(
-                BannerKind::Info,
-                "Preview running",
-                "You can keep using the app. You will be told when the preview is ready.".into(),
-                "Cancel Preview",
-            ));
-        }
-        if preview_ready {
-            let sentence = self
-                .previews
-                .get(&job.id)
-                .and_then(|t| match &t.state {
-                    TaskState::Ready(r) => Some(r.summary.sentence()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            return Some(spec(
-                BannerKind::Warning,
-                "Preview ready",
-                sentence,
-                "Review\u{2026}",
-            ));
+        if previewing || preview_ready {
+            // The status card shows the preview, with its own actions.
+            return None;
         }
         if let Some(b) = block {
             let action = match b.reason {
@@ -2488,7 +2503,6 @@ fn fact(grid: &gtk::Grid, row: i32, col: i32, name: &str) -> gtk::Label {
         .label("...")
         .xalign(0.0)
         .wrap(true)
-        .selectable(true)
         .build();
     v.add_css_class("fact-value");
     let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -2807,7 +2821,6 @@ impl Component for App {
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .selectable(true)
             .build();
         paths_label.add_css_class("dim-label");
         let titles = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -2840,11 +2853,7 @@ impl Component for App {
             .build();
         let headline = gtk::Label::builder().xalign(0.0).wrap(true).build();
         headline.add_css_class("title-3");
-        let detail = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .selectable(true)
-            .build();
+        let detail = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let status_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         status_text.append(&headline);
         status_text.append(&detail);
@@ -2873,6 +2882,24 @@ impl Component for App {
         card.add_css_class("card");
         card.add_css_class("status-card");
         card.append(&status_top);
+        // A running or ready preview lives here, not in a separate banner.
+        let card_action = gtk::Button::new();
+        card_action.add_css_class("pill");
+        let card_log = gtk::Button::with_label("View Log");
+        card_log.add_css_class("flat");
+        let card_actions = gtk::Box::builder().spacing(8).visible(false).build();
+        card_actions.add_css_class("banner-actions");
+        card_actions.append(&card_action);
+        card_actions.append(&card_log);
+        {
+            let (tx, id) = (tx.clone(), job_menu.id.clone());
+            card_action.connect_clicked(move |_| tx.emit(AppMsg::AlertAction(id.borrow().clone())));
+        }
+        {
+            let (tx, id) = (tx.clone(), job_menu.id.clone());
+            card_log.connect_clicked(move |_| tx.emit(AppMsg::ViewLogFor(id.borrow().clone())));
+        }
+        card.append(&card_actions);
         card.append(&progress);
         card.append(&active_grid);
         card.append(&grid);
@@ -2946,7 +2973,7 @@ impl Component for App {
         let ov_head = gtk::Box::builder().spacing(18).build();
         ov_head.append(&ov_icon);
         ov_head.append(&ov_text);
-        let ov_banner = Banner::new(&tx);
+        let ov_banner = Banner::compact(&tx);
         let ov_list = boxed_list("No sync folders");
         ov_list.set_selection_mode(gtk::SelectionMode::None);
         {
@@ -3307,6 +3334,8 @@ impl Component for App {
                 menu: job_menu,
                 banner: job_banner,
                 status_icon,
+                card_actions,
+                card_action,
                 headline,
                 detail,
                 progress,

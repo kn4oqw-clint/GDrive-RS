@@ -60,6 +60,10 @@ pub struct StatusRow {
     pub progress: Option<gtk::ProgressBar>,
     /// Overview only: trailing slot for the inline action and the row menu.
     pub end: Option<gtk::Box>,
+    /// Overview only: the stacked text column and the name line the progress bar
+    /// moves between (beside the name when wide, under the state text when narrow).
+    text: gtk::Box,
+    name_line: gtk::Box,
     last: std::cell::RefCell<String>,
 }
 
@@ -86,7 +90,9 @@ impl StatusRow {
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
-        text.append(&name);
+        let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        name_line.append(&name);
+        text.append(&name_line);
         text.append(&sub);
         let progress = overview.then(|| {
             let p = gtk::ProgressBar::builder()
@@ -135,6 +141,8 @@ impl StatusRow {
             trail,
             progress,
             end,
+            text,
+            name_line,
             last: Default::default(),
         }
     }
@@ -179,6 +187,23 @@ impl StatusRow {
 }
 
 impl StatusRow {
+    /// Overview only: put the progress bar beside the name (wide) or under the state
+    /// text (narrow). Moves the existing bar, so its value is kept.
+    pub fn set_wide(&self, wide: bool) {
+        let Some(p) = &self.progress else {
+            return;
+        };
+        let target = if wide { &self.name_line } else { &self.text };
+        if p.parent().as_ref() == Some(target.upcast_ref()) {
+            return;
+        }
+        p.unparent();
+        p.set_hexpand(wide);
+        p.set_valign(gtk::Align::Center);
+        p.set_margin_top(if wide { 0 } else { 4 });
+        target.append(p);
+    }
+
     /// Overview only: the state text at the end of the row.
     pub fn set_trail(&self, text: &str) {
         if let Some(t) = &self.trail {
