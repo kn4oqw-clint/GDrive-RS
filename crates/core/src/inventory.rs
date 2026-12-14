@@ -315,6 +315,57 @@ impl Inventory {
     }
 }
 
+/// Totals for the current choice, over the files listed so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Files that will sync, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// Files left out by an unticked box or a pattern rule, and their bytes.
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
+    /// Selected files that are only in Drive: what the first sync downloads, so the
+    /// extra space this computer needs.
+    pub download_files: u64,
+    pub download_bytes: u64,
+    /// Native Google files, which stay in Drive and are not counted above.
+    pub native_docs: u64,
+}
+
+impl Inventory {
+    /// Add up what a selection syncs. left_out: a pattern rule excludes this path.
+    /// hidden: a path the tree never shows (the access check file).
+    pub fn totals(
+        &self,
+        sel: &Selection,
+        left_out: impl Fn(&str, bool) -> bool,
+        hidden: impl Fn(&str) -> bool,
+    ) -> Totals {
+        let mut t = Totals::default();
+        for (path, n) in &self.nodes {
+            if n.is_dir || path.is_empty() || hidden(path) {
+                continue;
+            }
+            if n.native_doc {
+                t.native_docs += 1;
+                continue;
+            }
+            if sel.included(path) && !left_out(path, false) {
+                t.files += 1;
+                t.bytes += n.size;
+                if n.remote && !n.local {
+                    t.download_files += 1;
+                    t.download_bytes += n.size;
+                }
+            } else {
+                t.excluded_files += 1;
+                t.excluded_bytes += n.size;
+            }
+        }
+        t
+    }
+}
+
 /// Check-box state of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
@@ -791,6 +842,36 @@ mod tests {
             vec!["Documents/Drafts", "Documents/Invoices", "Documents/Plan"]
         );
         assert_eq!(inv.search("inv", 10), vec!["Documents/Invoices"]);
+    }
+
+    #[test]
+    fn totals_follow_the_selection() {
+        let inv = sample();
+        let mut sel = Selection::new(true);
+        let none = |_: &str, _: bool| false;
+        let shown = |_: &str| false;
+        let t = inv.totals(&sel, none, shown);
+        assert_eq!((t.files, t.bytes), (3, 2150));
+        assert_eq!((t.excluded_files, t.excluded_bytes), (0, 0));
+        // b.txt is only in Drive; a.pdf is on both sides; c.jpg only local.
+        assert_eq!((t.download_files, t.download_bytes), (1, 50));
+        assert_eq!(t.native_docs, 1);
+
+        sel.set("Documents", true, false);
+        sel.set("Documents/Invoices", true, true);
+        let t = inv.totals(&sel, none, shown);
+        assert_eq!((t.files, t.bytes), (2, 2100));
+        assert_eq!((t.excluded_files, t.excluded_bytes), (1, 50));
+        assert_eq!(t.download_bytes, 0);
+
+        // A pattern rule and the hidden check file count as left out or not at all.
+        let t = inv.totals(
+            &sel,
+            |p, _| p.ends_with(".jpg"),
+            |p| p == "Documents/Invoices/a.pdf",
+        );
+        assert_eq!((t.files, t.bytes), (0, 0));
+        assert_eq!((t.excluded_files, t.excluded_bytes), (2, 2050));
     }
 
     #[test]
