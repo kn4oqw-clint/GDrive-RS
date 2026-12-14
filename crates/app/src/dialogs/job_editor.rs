@@ -178,6 +178,10 @@ pub fn open(
             ui::run_blocking(
                 move || remote::list_remotes(&cfg),
                 move |r| match r {
+                    // The list reloads whenever the window regains focus, and opening
+                    // the dropdown's popover is itself a focus change. Rebuilding the
+                    // model closes the popover, so leave it alone when nothing changed.
+                    Ok(list) if !list.is_empty() && *remotes.borrow() == list => {}
                     Ok(list) => {
                         let current = remotes
                             .borrow()
