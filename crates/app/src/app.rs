@@ -5,7 +5,7 @@
 //! Nothing here blocks the GTK thread: systemctl calls run on worker threads and
 //! previews run in the app-owned PreviewManager, so the window stays usable.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,10 +15,13 @@ use adw::prelude::*;
 use chrono::Local;
 use gdrive_sync_core::config::{AppConfig, GlobalSettings, Job};
 use gdrive_sync_core::filters::{FilterMatcher, FilterMode, FilterRule};
-use gdrive_sync_core::preview::{display_state, input_revision, rollup, DisplayState};
-use gdrive_sync_core::rc::{human_bytes, human_duration};
+use gdrive_sync_core::preview::{
+    display_state, input_revision, job_gates, rollup, row_action, DisplayState, GateInput,
+    JobGates, RowAction,
+};
+use gdrive_sync_core::rc::{human_bytes, human_duration, Direction, TransferredItem, Transferring};
 use gdrive_sync_core::rclone::{rclone_version, RunKind, MIN_BISYNC_VERSION};
-use gdrive_sync_core::state::{BlockReason, FileLock, Outcome, RunRecord, StateStore};
+use gdrive_sync_core::state::{Block, BlockReason, FileLock, Outcome, RunRecord, StateStore};
 use gdrive_sync_core::status::{overall, Alert, JobStatus, JobView, Watchdog};
 use gdrive_sync_core::units::UnitManager;
 use gdrive_sync_core::watcher::{FollowUpQueue, JobWatcher, WatchProblem};
@@ -70,9 +73,18 @@ pub enum AppMsg {
     RestartNow,
     OpenLocal,
     OpenRemote,
-    ViewLog,
     ViewLogFor(String),
-    AlertAction,
+    /// The banner's action for a job: review, reconnect, restart, retry or cancel.
+    AlertAction(String),
+    /// Run a job action for a specific job (row and header menus).
+    ForJob(String, Box<AppMsg>),
+    /// The inline action of an overview row.
+    RowAction(String),
+    /// Activity, optionally scoped to one job.
+    ShowActivity(Option<String>),
+    DismissTrayNotice,
+    /// The empty state's single next step.
+    EmptyAction,
     /// Open the job's preview of this kind, starting one if there is no usable one.
     StartReview(String, RunKind),
     /// Confirm the preview with this generation (job id, generation).
@@ -104,6 +116,8 @@ pub enum CmdMsg {
     Startup {
         version: Result<String, String>,
         reconcile: Result<(), String>,
+        /// Whether rclone has any remote configured (None if it could not be read).
+        remotes: Option<bool>,
     },
     OpenUrl(Result<String, String>),
     /// Units written, daemon reloaded and timer applied for a saved job.
@@ -142,6 +156,10 @@ pub struct App {
     rclone_version: Option<String>,
     list_dirty: bool,
     activity_key: String,
+    /// Activity scoped to one job (from its page), or every job.
+    activity_filter: Option<String>,
+    has_remotes: Option<bool>,
+    tray_notice_dismissed: bool,
     hide_on_close: Rc<Cell<bool>>,
     previews: PreviewManager,
     /// Review windows by job; hidden, never destroyed, while the app runs.
@@ -163,11 +181,14 @@ pub struct AppWidgets {
     job_list: gtk::ListBox,
     job_rows: HashMap<String, StatusRow>,
     stack: gtk::Stack,
+    empty: adw::StatusPage,
+    empty_btn: gtk::Button,
     sys_banner: gtk::Box,
     sys_banner_text: gtk::Label,
+    tray_bar: gtk::Box,
     strip: TaskStrip,
     ov: OverviewPage,
-    activity: gtk::ListBox,
+    act: ActivityPage,
     d: Dashboard,
 }
 
@@ -175,8 +196,24 @@ struct OverviewPage {
     icon: gtk::Image,
     headline: gtk::Label,
     subline: gtk::Label,
+    banner: Banner,
     list: gtk::ListBox,
     rows: HashMap<String, StatusRow>,
+    extras: HashMap<String, RowExtras>,
+    recent: gtk::ListBox,
+    recent_key: String,
+}
+
+/// The inline action and the menu at the end of an overview row.
+struct RowExtras {
+    menu: JobMenu,
+    action: gtk::Button,
+}
+
+struct ActivityPage {
+    title: gtk::Label,
+    stack: gtk::Stack,
+    list: gtk::ListBox,
 }
 
 /// Background work outside the scrolling content. Hidden when empty.
@@ -189,29 +226,364 @@ struct TaskStrip {
 
 struct Dashboard {
     title: gtk::Label,
-    subtitle: gtk::Label,
+    paths: gtk::Label,
+    sync_btn: gtk::Button,
+    sync_reason: gtk::Label,
+    menu: JobMenu,
+    banner: Banner,
     status_icon: gtk::Image,
     headline: gtk::Label,
     detail: gtk::Label,
-    alert: gtk::Box,
-    alert_title: gtk::Label,
-    alert_text: gtk::Label,
-    alert_button: gtk::Button,
+    progress: gtk::ProgressBar,
     f_last: gtk::Label,
     f_next: gtk::Label,
-    f_speed: gtk::Label,
-    f_progress: gtk::Label,
-    f_errors: gtk::Label,
     f_watch: gtk::Label,
-    sync_btn: gtk::Button,
-    dry_btn: gtk::Button,
-    pause_btn: gtk::Button,
-    stop_btn: gtk::Button,
-    restart_btn: gtk::Button,
+    active_grid: gtk::Grid,
+    f_bytes: gtk::Label,
+    f_speed: gtk::Label,
+    f_eta: gtk::Label,
+    transfers_box: gtk::Box,
     transfers: gtk::ListBox,
+    transfer_rows: Vec<TransferRow>,
     recent_box: gtk::Box,
     recent: gtk::ListBox,
+    recent_key: String,
     history: gtk::ListBox,
+    history_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerKind {
+    Info,
+    Warning,
+    Error,
+}
+
+struct BannerSpec {
+    kind: BannerKind,
+    title: String,
+    text: String,
+    action: Option<String>,
+}
+
+/// One banner with the job it is about, its one resolving action and View Log.
+struct Banner {
+    bx: gtk::Box,
+    icon: gtk::Image,
+    title: gtk::Label,
+    text: gtk::Label,
+    action: gtk::Button,
+    id: Rc<RefCell<String>>,
+}
+
+impl Banner {
+    fn new(tx: &relm4::Sender<AppMsg>) -> Self {
+        let id = Rc::new(RefCell::new(String::new()));
+        let icon = gtk::Image::builder().valign(gtk::Align::Start).build();
+        let title = ui::heading("");
+        title.set_wrap(true);
+        let text = ui::label("");
+        let action = gtk::Button::new();
+        action.add_css_class("pill");
+        {
+            let (tx, id) = (tx.clone(), id.clone());
+            action.connect_clicked(move |_| tx.emit(AppMsg::AlertAction(id.borrow().clone())));
+        }
+        let log = gtk::Button::with_label("View Log");
+        log.add_css_class("flat");
+        {
+            let (tx, id) = (tx.clone(), id.clone());
+            log.connect_clicked(move |_| tx.emit(AppMsg::ViewLogFor(id.borrow().clone())));
+        }
+        let buttons = gtk::Box::builder().spacing(8).build();
+        buttons.add_css_class("banner-actions");
+        buttons.append(&action);
+        buttons.append(&log);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        body.set_hexpand(true);
+        body.append(&title);
+        body.append(&text);
+        body.append(&buttons);
+        let bx = gtk::Box::builder().spacing(12).visible(false).build();
+        bx.add_css_class("alert-box");
+        bx.append(&icon);
+        bx.append(&body);
+        Banner {
+            bx,
+            icon,
+            title,
+            text,
+            action,
+            id,
+        }
+    }
+
+    fn show(&self, id: &str, spec: Option<BannerSpec>) {
+        let Some(s) = spec else {
+            self.bx.set_visible(false);
+            return;
+        };
+        *self.id.borrow_mut() = id.to_string();
+        self.bx.set_visible(true);
+        self.title.set_label(&s.title);
+        self.text.set_label(&s.text);
+        self.text.set_visible(!s.text.is_empty());
+        self.action.set_visible(s.action.is_some());
+        if let Some(a) = &s.action {
+            self.action.set_label(a);
+        }
+        let (icon, class) = match s.kind {
+            BannerKind::Info => ("dialog-information-symbolic", "info"),
+            BannerKind::Warning => ("dialog-warning-symbolic", "warning"),
+            BannerKind::Error => ("dialog-error-symbolic", "error"),
+        };
+        self.icon.set_icon_name(Some(icon));
+        for c in ["info", "warning", "error"] {
+            self.bx.remove_css_class(c);
+        }
+        self.bx.add_css_class(class);
+        // Only a pending review is a suggested step; cancelling never is, and a red
+        // suggested button on a red banner would read as destructive.
+        if s.kind == BannerKind::Warning {
+            self.action.add_css_class("suggested-action");
+        } else {
+            self.action.remove_css_class("suggested-action");
+        }
+        self.bx
+            .update_property(&[gtk::accessible::Property::Description(&s.title)]);
+    }
+}
+
+type JobFn = fn(String) -> AppMsg;
+
+/// Job actions shared by the job header menu and every overview row menu.
+fn job_actions() -> Vec<(&'static str, JobFn)> {
+    fn on(id: String, msg: AppMsg) -> AppMsg {
+        AppMsg::ForJob(id, Box::new(msg))
+    }
+    vec![
+        ("sync", |id| on(id, AppMsg::SyncNow)),
+        ("preview", |id| on(id, AppMsg::DryRun)),
+        ("cancel-preview", AppMsg::CancelPreview),
+        ("pause", |id| on(id, AppMsg::TogglePause)),
+        ("resume", |id| on(id, AppMsg::TogglePause)),
+        ("stop", |id| on(id, AppMsg::StopRun)),
+        ("open-folder", |id| on(id, AppMsg::OpenLocal)),
+        ("open-drive", |id| on(id, AppMsg::OpenRemote)),
+        ("exclusions", |id| on(id, AppMsg::EditFilters)),
+        ("edit", |id| on(id, AppMsg::EditJob)),
+        ("view-log", AppMsg::ViewLogFor),
+        ("delete", |id| on(id, AppMsg::DeleteJob)),
+    ]
+}
+
+/// The menu, in the spec's order: run actions, open actions, settings, then Delete
+/// alone after a separator. Actions that do not apply are hidden, not greyed out.
+fn job_menu_model(with_sync: bool) -> gtk::gio::Menu {
+    let item = |label: &str, action: &str, hide: bool| {
+        let i = gtk::gio::MenuItem::new(Some(label), Some(action));
+        if hide {
+            i.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        }
+        i
+    };
+    let menu = gtk::gio::Menu::new();
+    let run = gtk::gio::Menu::new();
+    if with_sync {
+        run.append_item(&item("Sync Now", "job.sync", false));
+    }
+    run.append_item(&item("Preview Changes", "job.preview", true));
+    run.append_item(&item("Cancel Preview", "job.cancel-preview", true));
+    run.append_item(&item("Pause", "job.pause", true));
+    run.append_item(&item("Resume", "job.resume", true));
+    run.append_item(&item("Stop", "job.stop", true));
+    menu.append_section(None, &run);
+    let open = gtk::gio::Menu::new();
+    open.append_item(&item("Open Folder", "job.open-folder", false));
+    open.append_item(&item("Open in Drive", "job.open-drive", false));
+    menu.append_section(None, &open);
+    let settings = gtk::gio::Menu::new();
+    settings.append_item(&item("Exclusions\u{2026}", "job.exclusions", false));
+    settings.append_item(&item("Edit Job\u{2026}", "job.edit", false));
+    settings.append_item(&item("View Log", "job.view-log", false));
+    menu.append_section(None, &settings);
+    let danger = gtk::gio::Menu::new();
+    danger.append_item(&item("Delete\u{2026}", "job.delete", false));
+    menu.append_section(None, &danger);
+    menu
+}
+
+struct JobMenu {
+    group: gtk::gio::SimpleActionGroup,
+    actions: Vec<(&'static str, gtk::gio::SimpleAction)>,
+    id: Rc<RefCell<String>>,
+}
+
+impl JobMenu {
+    fn new(tx: &relm4::Sender<AppMsg>, id: &str) -> Self {
+        let group = gtk::gio::SimpleActionGroup::new();
+        let id = Rc::new(RefCell::new(id.to_string()));
+        let mut actions = Vec::new();
+        for (name, f) in job_actions() {
+            let a = gtk::gio::SimpleAction::new(name, None);
+            let (tx, id) = (tx.clone(), id.clone());
+            a.connect_activate(move |_, _| tx.emit(f(id.borrow().clone())));
+            group.add_action(&a);
+            actions.push((name, a));
+        }
+        JobMenu { group, actions, id }
+    }
+
+    fn apply(&self, g: &JobGates) {
+        for (name, a) in &self.actions {
+            a.set_enabled(match *name {
+                "sync" => g.sync_now.is_ok(),
+                "preview" => g.preview,
+                "cancel-preview" => g.cancel_preview,
+                "pause" => g.pause,
+                "resume" => g.resume,
+                "stop" => g.stop,
+                _ => true,
+            });
+        }
+    }
+
+    fn button(&self, with_sync: bool, tooltip: &str) -> gtk::MenuButton {
+        let mb = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .menu_model(&job_menu_model(with_sync))
+            .tooltip_text(tooltip)
+            .valign(gtk::Align::Center)
+            .build();
+        mb.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+        mb.insert_action_group("job", Some(&self.group));
+        mb
+    }
+}
+
+/// A live transfer row, updated in place while the same files are moving.
+struct TransferRow {
+    name: String,
+    row: gtk::Box,
+    icon: gtk::Image,
+    bar: gtk::ProgressBar,
+    info: gtk::Label,
+}
+
+impl TransferRow {
+    fn new(name: &str) -> Self {
+        let icon = gtk::Image::new();
+        let label = gtk::Label::builder()
+            .label(name)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        let bar = gtk::ProgressBar::builder()
+            .valign(gtk::Align::Center)
+            .width_request(120)
+            .build();
+        let info = gtk::Label::builder().xalign(1.0).width_chars(22).build();
+        info.add_css_class("dim-label");
+        info.add_css_class("numeric");
+        info.add_css_class("caption");
+        let row = gtk::Box::builder()
+            .spacing(12)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+        row.append(&icon);
+        row.append(&label);
+        row.append(&bar);
+        row.append(&info);
+        TransferRow {
+            name: name.to_string(),
+            row,
+            icon,
+            bar,
+            info,
+        }
+    }
+
+    fn update(&self, t: &Transferring) {
+        let dir = t.direction();
+        self.icon.set_icon_name(Some(dir.icon_name()));
+        self.icon.set_tooltip_text(Some(dir.label()));
+        for c in ["direction-up", "direction-down"] {
+            self.icon.remove_css_class(c);
+        }
+        match dir {
+            Direction::Upload => self.icon.add_css_class("direction-up"),
+            Direction::Download => self.icon.add_css_class("direction-down"),
+            Direction::Unknown => {}
+        }
+        self.bar
+            .set_fraction((t.percentage as f64 / 100.0).clamp(0.0, 1.0));
+        let eta = t
+            .eta
+            .map(|e| format!(" \u{b7} {} left", human_duration(e)))
+            .unwrap_or_default();
+        self.info.set_label(&format!(
+            "{}% \u{b7} {}/s{eta}",
+            t.percentage,
+            human_bytes(t.speed)
+        ));
+        self.row
+            .update_property(&[gtk::accessible::Property::Description(&format!(
+                "{} {}, {}%",
+                dir.label(),
+                self.name,
+                t.percentage
+            ))]);
+    }
+}
+
+/// One plain sentence for a failed job; rclone's own wording stays in View Log.
+fn failure_sentence(view: Option<&JobView>) -> String {
+    match view.map(|v| v.status) {
+        Some(JobStatus::Offline) => {
+            "Check the internet connection. It tries again on the next scheduled run.".into()
+        }
+        Some(JobStatus::Retrying) => "It tries again shortly.".into(),
+        _ => "The last sync failed. View Log has the details.".into(),
+    }
+}
+
+/// When the next scheduled run is: a missing schedule and an unknown time differ.
+fn next_run_text(view: Option<&JobView>, paused: bool, running: bool, blocked: bool) -> String {
+    let Some(v) = view else {
+        return "Checking\u{2026}".into();
+    };
+    if running {
+        "Running now".into()
+    } else if paused {
+        "Paused".into()
+    } else if blocked {
+        "After you review the changes".into()
+    } else {
+        match v.next_run {
+            Some(t) => format_time(Some(t)),
+            None if !v.timer_enabled => "No schedule (timer is off)".into(),
+            None => "Not known right now".into(),
+        }
+    }
+}
+
+fn history_row(title: &str, r: &RunRecord) -> adw::ActionRow {
+    let (icon, sub) = history_line(r);
+    let row = adw::ActionRow::builder()
+        .title(gtk::glib::markup_escape_text(title).as_str())
+        .subtitle(gtk::glib::markup_escape_text(&sub).as_str())
+        .subtitle_lines(3)
+        .build();
+    let img = gtk::Image::from_icon_name(icon);
+    if r.outcome == Outcome::Failed {
+        img.add_css_class("state-error");
+    }
+    row.add_prefix(&img);
+    row
 }
 
 /// Plain wording for a run in the history (no internal terms like "lock" or origin).
@@ -814,6 +1186,10 @@ impl App {
                     }
                     self.selected = Some(id.clone());
                 }
+                if page == Page::Activity {
+                    self.activity_filter = None;
+                    self.activity_key.clear();
+                }
                 if self.page != page {
                     self.page = page;
                 }
@@ -861,11 +1237,16 @@ impl App {
                 if let Some(job) = self.selected_job() {
                     let tx = sender.input_sender().clone();
                     let id = job.id.clone();
+                    let preview_note = if self.previews.is_previewing(&id) {
+                        " Its running preview is cancelled."
+                    } else {
+                        ""
+                    };
                     ui::confirm(
                         window,
                         &format!("Delete \u{201c}{}\u{201d}?", job.display_label()),
                         &format!(
-                            "Its schedule, service and exclusion rules are removed and it stops syncing. No files are deleted: {} and the Google Drive folder {} stay as they are.",
+                            "Its schedule, service and exclusion rules are removed and it stops syncing.{preview_note} No files are deleted: {} and the Google Drive folder {} stay as they are.",
                             job.local_path.display(),
                             job.remote_spec()
                         ),
@@ -1041,7 +1422,9 @@ impl App {
             AppMsg::TogglePause => {
                 if let Some(id) = self.selected.clone() {
                     let paused = self.store().is_paused(&id);
-                    let msg = if paused {
+                    let msg = if paused && self.store().blocked(&id).is_some() {
+                        "Resumed. This folder still needs a review before it syncs."
+                    } else if paused {
                         "Resumed"
                     } else {
                         "Paused. A running sync finishes first."
@@ -1124,20 +1507,15 @@ impl App {
                     });
                 }
             }
-            AppMsg::ViewLog => {
-                if let Some(job) = self.selected_job() {
-                    dialogs::log_viewer::open(window, &self.paths, job);
-                }
-            }
             AppMsg::ViewLogFor(id) => {
                 if let Some(job) = self.cfg.job(&id) {
                     dialogs::log_viewer::open(window, &self.paths, job);
                 }
             }
-            AppMsg::AlertAction => {
-                let Some(id) = self.selected.clone() else {
+            AppMsg::AlertAction(id) => {
+                if self.cfg.job(&id).is_none() {
                     return;
-                };
+                }
                 if self.previews.is_previewing(&id) {
                     sender.input(AppMsg::CancelPreview(id));
                     return;
@@ -1150,7 +1528,7 @@ impl App {
                 if let Some(b) = self.store().blocked(&id) {
                     if b.reason == BlockReason::UnsafeLocalPath {
                         // Only choosing a different folder resolves this one.
-                        sender.input(AppMsg::EditJob);
+                        sender.input(AppMsg::ForJob(id, Box::new(AppMsg::EditJob)));
                     } else {
                         sender.input(AppMsg::StartReview(id, b.reason.recovery_kind()));
                     }
@@ -1158,7 +1536,80 @@ impl App {
                     let remote = self.cfg.job(&id).map(|j| j.remote.clone());
                     sender.input(AppMsg::Reauthorize(remote));
                 } else if view.is_some_and(|v| v.stalled) {
-                    sender.input(AppMsg::RestartNow);
+                    sender.input(AppMsg::ForJob(id, Box::new(AppMsg::RestartNow)));
+                } else {
+                    sender.input(AppMsg::RowAction(id));
+                }
+            }
+            AppMsg::ForJob(id, inner) => {
+                if self.cfg.job(&id).is_none() {
+                    return;
+                }
+                self.selected = Some(id);
+                self.update_inner(*inner, sender, widgets, root);
+                // The job page always shows the job it was opened for.
+                if let Page::Job(p) = &self.page {
+                    self.selected = Some(p.clone());
+                }
+            }
+            AppMsg::RowAction(id) => {
+                let previewing = self.previews.is_previewing(&id);
+                let ready = self.preview_ready(&id);
+                let view = self.views.get(&id);
+                match row_action(view, previewing, ready) {
+                    RowAction::None => {}
+                    RowAction::OpenPreview => self.open_review(&id, window, sender),
+                    RowAction::Review if ready => self.open_review(&id, window, sender),
+                    RowAction::Review => {
+                        let block = self
+                            .store()
+                            .blocked(&id)
+                            .or_else(|| view.and_then(|v| v.block.clone()));
+                        match block {
+                            Some(b) if b.reason == BlockReason::UnsafeLocalPath => {
+                                sender.input(AppMsg::ForJob(id, Box::new(AppMsg::EditJob)))
+                            }
+                            Some(b) => {
+                                sender.input(AppMsg::StartReview(id, b.reason.recovery_kind()))
+                            }
+                            None => sender.input(AppMsg::StartReview(id, RunKind::DryRun)),
+                        }
+                    }
+                    RowAction::Retry => {
+                        // Retrying goes through every gate again; a pending review
+                        // routes to the review instead of running.
+                        if let Some(b) = self.store().blocked(&id) {
+                            sender.input(AppMsg::StartReview(id, b.reason.recovery_kind()));
+                        } else if let Err(e) =
+                            self.start_sync(&id, sender, Some("Trying again".into()))
+                        {
+                            toast(widgets, &e);
+                        }
+                    }
+                    RowAction::Reconnect => {
+                        let remote = self.cfg.job(&id).map(|j| j.remote.clone());
+                        sender.input(AppMsg::Reauthorize(remote));
+                    }
+                }
+            }
+            AppMsg::ShowActivity(filter) => {
+                self.activity_filter = filter.filter(|id| self.cfg.job(id).is_some());
+                self.page = Page::Activity;
+                if widgets.leaflet.is_folded() {
+                    widgets.leaflet.set_visible_child(&widgets.content_box);
+                }
+            }
+            AppMsg::DismissTrayNotice => {
+                self.tray_notice_dismissed = true;
+                if let Err(e) = std::fs::write(tray_notice_marker(&self.paths), b"") {
+                    eprintln!("could not remember the dismissed notice: {e}");
+                }
+            }
+            AppMsg::EmptyAction => {
+                if self.has_remotes == Some(false) {
+                    sender.input(AppMsg::ManageRemotes);
+                } else {
+                    sender.input(AppMsg::NewJob);
                 }
             }
             AppMsg::OpenSettings => dialogs::settings::open(
@@ -1199,6 +1650,7 @@ impl App {
                 sender.input_sender().clone(),
             ),
             AppMsg::RemoteAuthorized(name) => {
+                self.has_remotes = Some(true);
                 toast(
                     widgets,
                     &format!("Account \u{201c}{name}\u{201d} connected"),
@@ -1286,20 +1738,18 @@ impl App {
         if let Some(e) = &self.systemd_error {
             problems.push(format!("systemd user manager unavailable: {e}"));
         }
-        if self.tray_error.is_some() {
-            let how = if self.relaunch_ok && self.cfg.settings.close_to_tray {
-                "Closing this window keeps GDrive RS running in the background; open it again from your app launcher."
-            } else {
-                "Closing this window quits the app and stops file watching."
-            };
-            problems.push(if sysinfo::is_gnome() {
-                format!("No system tray is available. On GNOME install and enable the AppIndicator extension (package gnome-shell-extension-appindicator). {how}")
-            } else {
-                format!("No system tray is available. {how}")
-            });
+        let hides = self.relaunch_ok && self.cfg.settings.close_to_tray;
+        if self.tray_error.is_some() && !hides {
+            problems.push(
+                "No system tray is available. Closing this window quits the app and stops file watching."
+                    .into(),
+            );
         }
         w.sys_banner.set_visible(!problems.is_empty());
         w.sys_banner_text.set_label(&problems.join("\n\n"));
+        // Without a tray the window still hides on close; say so once, dismissibly.
+        w.tray_bar
+            .set_visible(self.tray_error.is_some() && hides && !self.tray_notice_dismissed);
 
         // Sidebar and overview rows: rebuilt only when the job list changes, updated in
         // place otherwise so selection and focus survive polling.
@@ -1308,26 +1758,87 @@ impl App {
             w.job_rows.clear();
             ui::clear_list(&w.ov.list);
             w.ov.rows.clear();
+            w.ov.extras.clear();
+            let tx = sender.input_sender().clone();
             for job in &self.cfg.jobs {
                 let r = StatusRow::new(job, false);
                 w.job_list.append(&r.row);
                 w.job_rows.insert(job.id.clone(), r);
                 let o = StatusRow::new(job, true);
                 o.row.set_activatable(true);
+                let menu = JobMenu::new(&tx, &job.id);
+                let action = gtk::Button::builder()
+                    .valign(gtk::Align::Center)
+                    .visible(false)
+                    .build();
+                {
+                    let (tx, id) = (tx.clone(), job.id.clone());
+                    action.connect_clicked(move |_| tx.emit(AppMsg::RowAction(id.clone())));
+                }
+                if let Some(end) = &o.end {
+                    end.append(&action);
+                    let mb =
+                        menu.button(true, &format!("More actions for {}", job.display_label()));
+                    mb.add_css_class("flat");
+                    end.append(&mb);
+                }
                 w.ov.list.append(&o.row);
                 w.ov.rows.insert(job.id.clone(), o);
+                w.ov.extras
+                    .insert(job.id.clone(), RowExtras { menu, action });
             }
         }
         let mut states = Vec::new();
         for job in &self.cfg.jobs {
-            let state = self.state_of(&job.id);
+            let id = &job.id;
+            let state = self.state_of(id);
             states.push(state);
-            let text = self.state_text(&job.id);
-            if let Some(r) = w.job_rows.get(&job.id) {
+            let text = self.state_text(id);
+            if let Some(r) = w.job_rows.get(id) {
                 r.set_state(job, state, &text);
             }
-            if let Some(r) = w.ov.rows.get(&job.id) {
-                r.set_state(job, state, &text);
+            let view = self.views.get(id);
+            if let Some(r) = w.ov.rows.get(id) {
+                // The overview's second line is the last successful sync; the state
+                // sits at the end of the row with its symbol.
+                r.set_state(
+                    job,
+                    state,
+                    &ui::last_synced(view.and_then(|v| v.last_success)),
+                );
+                let trail = match state {
+                    DisplayState::Syncing => text.replace("Syncing \u{b7} ", "Syncing "),
+                    _ => state.label().to_string(),
+                };
+                r.set_trail(&trail);
+                if let Some(p) = &r.progress {
+                    let stats = view.filter(|v| v.running).and_then(|v| v.stats.as_ref());
+                    p.set_visible(state == DisplayState::Syncing);
+                    match stats.filter(|s| s.total_bytes > 0) {
+                        Some(s) => {
+                            p.set_fraction((s.bytes as f64 / s.total_bytes as f64).clamp(0.0, 1.0))
+                        }
+                        None if state == DisplayState::Syncing => p.pulse(),
+                        None => {}
+                    }
+                }
+            }
+            if let Some(x) = w.ov.extras.get(id) {
+                x.menu.apply(&self.gates(id));
+                let act = row_action(
+                    view,
+                    self.previews.is_previewing(id),
+                    self.preview_ready(id),
+                );
+                x.action.set_visible(act != RowAction::None);
+                if act != RowAction::None && x.action.label().as_deref() != Some(act.label()) {
+                    x.action.set_label(act.label());
+                    x.action.set_tooltip_text(Some(&format!(
+                        "{} {}",
+                        act.label(),
+                        job.display_label()
+                    )));
+                }
             }
         }
 
@@ -1367,7 +1878,7 @@ impl App {
         select(&w.job_list, job_page.as_deref());
         select(
             &w.nav_activity,
-            (self.page == Page::Activity).then_some("activity"),
+            (self.page == Page::Activity && self.activity_filter.is_none()).then_some("activity"),
         );
 
         // Overview header.
@@ -1388,6 +1899,7 @@ impl App {
         };
         w.ov.icon.set_icon_name(Some(icon));
         ui::set_state_class(&w.ov.icon, class);
+        self.render_overview_extras(w);
 
         self.render_strip(w, sender);
         if self.page == Page::Activity {
@@ -1395,19 +1907,45 @@ impl App {
         }
 
         // Page and title.
-        let title = match &self.page {
-            Page::Overview => "Overview".to_string(),
-            Page::Activity => "Activity".to_string(),
-            Page::Job(_) => self
-                .selected_job()
-                .map(|j| j.display_label().to_string())
-                .unwrap_or_default(),
+        let (title, subtitle) = match &self.page {
+            Page::Overview => ("Overview".to_string(), String::new()),
+            Page::Activity => (
+                "Activity".to_string(),
+                self.activity_filter
+                    .as_deref()
+                    .map(|id| self.label_of(id))
+                    .unwrap_or_default(),
+            ),
+            Page::Job(_) => (
+                self.selected_job()
+                    .map(|j| j.display_label().to_string())
+                    .unwrap_or_default(),
+                String::new(),
+            ),
         };
         w.content_title.set_title(&title);
+        w.content_title.set_subtitle(&subtitle);
         let folded = w.leaflet.is_folded();
         w.back_btn.set_visible(folded);
 
         if self.cfg.jobs.is_empty() && self.page != Page::Activity {
+            // One next step: connect an account first if there is none.
+            let (t, desc, b) = if self.has_remotes == Some(false) {
+                (
+                    "Connect Your Google Account",
+                    "GDrive RS syncs folders on this computer with Google Drive. Start by connecting the account to sync with.",
+                    "Connect Google Account",
+                )
+            } else {
+                (
+                    "No Sync Folders Yet",
+                    "A sync folder keeps a folder on this computer and a Google Drive folder in sync both ways. You choose what stays out.",
+                    "Add Sync Folder",
+                )
+            };
+            w.empty.set_title(t);
+            w.empty.set_description(Some(desc));
+            w.empty_btn.set_content(b, "list-add-symbolic");
             w.stack.set_visible_child_name("empty");
             return;
         }
@@ -1422,35 +1960,135 @@ impl App {
             }
             Page::Job(_) => w.stack.set_visible_child_name("job"),
         }
-        let Some(job) = self.selected_job() else {
+        let Some(job) = self.selected_job().cloned() else {
             return;
         };
-        let d = &w.d;
-        let view = self.views.get(&job.id);
-        let paused = self.store().is_paused(&job.id);
-        let previewing = self.previews.is_previewing(&job.id);
-        let preview_ready = self.preview_ready(&job.id);
+        self.render_job(&job, w);
+    }
+
+    /// Overview banner (the first failing job) and recent activity.
+    fn render_overview_extras(&mut self, w: &mut AppWidgets) {
+        let failing: Vec<&Job> = self
+            .cfg
+            .jobs
+            .iter()
+            .filter(|j| self.state_of(&j.id) == DisplayState::Error)
+            .collect();
+        let attention = self
+            .cfg
+            .jobs
+            .iter()
+            .filter(|j| self.state_of(&j.id).needs_attention())
+            .count();
+        match failing.first() {
+            Some(job) => {
+                let view = self.views.get(&job.id);
+                let act = row_action(view, false, false);
+                let mut text = failure_sentence(view);
+                let more = attention.saturating_sub(1);
+                if more > 0 {
+                    text.push_str(&format!(
+                        " {more} more folder{} need{} attention; see the list below.",
+                        if more == 1 { "" } else { "s" },
+                        if more == 1 { "s" } else { "" }
+                    ));
+                }
+                w.ov.banner.show(
+                    &job.id,
+                    Some(BannerSpec {
+                        kind: BannerKind::Error,
+                        title: format!("{}: {}", job.display_label(), self.state_text(&job.id)),
+                        text,
+                        action: (act != RowAction::None).then(|| act.label().to_string()),
+                    }),
+                );
+            }
+            None => w.ov.banner.show("", None),
+        }
+
+        let mut runs: Vec<(&str, &RunRecord)> = Vec::new();
+        for job in &self.cfg.jobs {
+            if let Some(v) = self.views.get(&job.id) {
+                for r in &v.state.history {
+                    runs.push((job.display_label(), r));
+                }
+            }
+        }
+        runs.sort_by_key(|a| std::cmp::Reverse(a.1.finished));
+        runs.truncate(5);
+        let key = runs
+            .iter()
+            .map(|(l, r)| format!("{l}{:?}", r.finished))
+            .collect::<String>();
+        if key != w.ov.recent_key {
+            w.ov.recent_key = key;
+            ui::clear_list(&w.ov.recent);
+            for (label, r) in runs {
+                w.ov.recent
+                    .append(&history_row(&format!("{label}: {}", r.kind.label()), r));
+            }
+        }
+    }
+
+    fn render_job(&self, job: &Job, w: &mut AppWidgets) {
+        let id = job.id.clone();
+        let store = self.store();
+        let view = self.views.get(&id);
+        let paused = store.is_paused(&id);
+        let previewing = self.previews.is_previewing(&id);
+        let preview_ready = self.preview_ready(&id);
+        let running = view.is_some_and(|v| v.running);
+        let block = view
+            .and_then(|v| v.block.clone())
+            .or_else(|| store.blocked(&id));
+        let gates = self.gates(&id);
+        let state = self.state_of(&id);
+        let banner = self.job_banner(job, view, block.as_ref(), previewing, preview_ready);
+        let watch = self.watch_text(job);
+        let preview_text = self.previews.get(&id).map(|t| t.progress_text());
+        let d = &mut w.d;
+
+        // Header: name, paths, Sync Now and the job menu.
+        *d.menu.id.borrow_mut() = id.clone();
+        d.menu.apply(&gates);
         d.title.set_label(job.display_label());
-        d.subtitle.set_label(&format!(
+        d.paths.set_label(&format!(
             "{}  \u{21c4}  {}",
             job.local_path.display(),
             job.remote_spec()
         ));
+        let reason = gates.sync_now.err();
+        d.sync_btn.set_sensitive(reason.is_none());
+        d.sync_btn
+            .set_tooltip_text(Some(reason.unwrap_or("Sync this folder now")));
+        d.sync_reason.set_label(reason.unwrap_or_default());
+        d.sync_reason.set_visible(reason.is_some());
+        d.banner.show(&id, banner);
 
-        let state = self.state_of(&job.id);
+        // Status card.
         let (headline, detail) = match view {
             Some(v) if v.running => (v.headline.clone(), v.detail.clone()),
-            Some(v) if previewing => (
+            _ if previewing => (
                 "Previewing changes".to_string(),
-                self.previews
-                    .get(&job.id)
-                    .map(|t| t.progress_text())
-                    .unwrap_or_else(|| v.detail.clone()),
+                preview_text.unwrap_or_default(),
             ),
-            Some(_) if preview_ready => (
+            _ if preview_ready => (
                 "Preview ready".to_string(),
                 "Review it to see what will change. Nothing changes until you confirm.".to_string(),
             ),
+            // The banner explains blocks and failures; the card says what that means
+            // for syncing, without repeating it or showing rclone's wording.
+            Some(_) if block.is_some() => (
+                "Waiting for your review".to_string(),
+                "Nothing syncs automatically until you review and confirm.".to_string(),
+            ),
+            Some(v) if v.status == JobStatus::AuthExpired => {
+                ("Waiting for you to reconnect".to_string(), String::new())
+            }
+            Some(v) if v.status == JobStatus::Offline => {
+                ("Waiting for a connection".to_string(), String::new())
+            }
+            Some(_) if state == DisplayState::Error => ("Sync failed".to_string(), String::new()),
             Some(v) => (v.headline.clone(), v.detail.clone()),
             None => ("Checking status\u{2026}".into(), String::new()),
         };
@@ -1459,22 +2097,158 @@ impl App {
         d.headline.set_label(&headline);
         d.detail.set_label(&detail);
         d.detail.set_visible(!detail.is_empty());
+        d.f_last
+            .set_label(&format_time(view.and_then(|v| v.last_success)));
+        d.f_next
+            .set_label(&next_run_text(view, paused, running, block.is_some()));
+        d.f_watch.set_label(&watch);
+        let stats = view.and_then(|v| v.stats.as_ref()).filter(|_| running);
+        d.progress.set_visible(running);
+        d.active_grid.set_visible(running);
+        if running {
+            let known = stats.filter(|s| s.total_bytes > 0);
+            match known {
+                Some(s) => {
+                    let f = (s.bytes as f64 / s.total_bytes as f64).clamp(0.0, 1.0);
+                    d.progress.set_fraction(f);
+                    d.f_bytes.set_label(&format!(
+                        "{} of {} ({}%)",
+                        human_bytes(s.bytes as f64),
+                        human_bytes(s.total_bytes as f64),
+                        (f * 100.0).round() as u32
+                    ));
+                }
+                None => {
+                    d.progress.pulse();
+                    d.f_bytes.set_label(&match stats {
+                        Some(s) if s.bytes > 0 => format!("{} so far", human_bytes(s.bytes as f64)),
+                        _ => "Comparing both sides\u{2026}".to_string(),
+                    });
+                }
+            }
+            d.f_speed.set_label(
+                &stats
+                    .filter(|s| s.speed > 0.0)
+                    .map(|s| format!("{}/s", human_bytes(s.speed)))
+                    .unwrap_or_else(|| "Not known yet".into()),
+            );
+            d.f_eta.set_label(
+                &known
+                    .and_then(|s| s.eta)
+                    .map(human_duration)
+                    .unwrap_or_else(|| "Not known yet".into()),
+            );
+        }
 
-        // Alert box with the one action that resolves the current problem.
-        let block = view.and_then(|v| v.block.clone());
-        // While a run is in progress (typically the initial sync or a re-baseline that
-        // will lift the block), show its progress instead of the block banner.
-        let block_banner = block.as_ref().filter(|_| !view.is_some_and(|v| v.running));
-        // A running or ready preview replaces the block banner and its competing
-        // actions. The block itself stays in place until the reviewed run lifts it.
-        let alert: Option<(String, String, &str, bool)> = if previewing {
-            Some((
-                "Preview running".into(),
+        // Live transfers, updated in place while the same files move.
+        let items: Vec<&Transferring> = stats
+            .map(|s| s.transferring.iter().collect())
+            .unwrap_or_default();
+        let same = items.len() == d.transfer_rows.len()
+            && items
+                .iter()
+                .zip(&d.transfer_rows)
+                .all(|(t, r)| t.name == r.name);
+        if !same {
+            ui::clear_list(&d.transfers);
+            d.transfer_rows.clear();
+            for t in &items {
+                let r = TransferRow::new(&t.name);
+                d.transfers.append(&r.row);
+                d.transfer_rows.push(r);
+            }
+        }
+        for (r, t) in d.transfer_rows.iter().zip(&items) {
+            r.update(t);
+        }
+        d.transfers_box.set_visible(running && !items.is_empty());
+
+        // Completed this run: direction and size.
+        let done: Vec<&TransferredItem> = view
+            .filter(|_| running)
+            .map(|v| v.transferred.iter().filter(|t| !t.checked).collect())
+            .unwrap_or_default();
+        let key = format!(
+            "{id}|{}|{}",
+            done.len(),
+            done.first().map(|t| t.name.as_str()).unwrap_or_default()
+        );
+        if key != d.recent_key {
+            d.recent_key = key;
+            ui::clear_list(&d.recent);
+            for t in done.iter().take(30) {
+                let dir = t.direction();
+                let ok = t.error.is_empty();
+                let row = adw::ActionRow::builder()
+                    .title(gtk::glib::markup_escape_text(&t.name).as_str())
+                    .subtitle(if ok {
+                        format!("{} \u{b7} {}", dir.done_label(), human_bytes(t.size as f64))
+                    } else {
+                        "Could not be copied. Details are in View Log.".to_string()
+                    })
+                    .build();
+                let img = gtk::Image::from_icon_name(if ok {
+                    dir.icon_name()
+                } else {
+                    "dialog-error-symbolic"
+                });
+                if !ok {
+                    img.add_css_class("state-error");
+                }
+                row.add_prefix(&img);
+                d.recent.append(&row);
+            }
+        }
+        d.recent_box.set_visible(running && !done.is_empty());
+
+        // This job's recent activity.
+        let history: Vec<&RunRecord> = view
+            .map(|v| v.state.history.iter().collect())
+            .unwrap_or_default();
+        let key = format!(
+            "{id}|{}|{:?}",
+            history.len(),
+            history.last().map(|r| r.finished)
+        );
+        if key != d.history_key {
+            d.history_key = key;
+            ui::clear_list(&d.history);
+            for r in history.iter().rev().take(5) {
+                d.history.append(&history_row(r.kind.label(), r));
+            }
+        }
+    }
+
+    /// The one banner on a job page: a running or ready preview replaces the block
+    /// banner (the block itself stays); then the block, an expired account, a stall
+    /// and finally a failed run.
+    fn job_banner(
+        &self,
+        job: &Job,
+        view: Option<&JobView>,
+        block: Option<&Block>,
+        previewing: bool,
+        preview_ready: bool,
+    ) -> Option<BannerSpec> {
+        let running = view.is_some_and(|v| v.running);
+        if running {
+            return None;
+        }
+        let spec = |kind, title: &str, text: String, action: &str| BannerSpec {
+            kind,
+            title: title.to_string(),
+            text,
+            action: (!action.is_empty()).then(|| action.to_string()),
+        };
+        if previewing {
+            return Some(spec(
+                BannerKind::Info,
+                "Preview running",
                 "You can keep using the app. You will be told when the preview is ready.".into(),
                 "Cancel Preview",
-                false,
-            ))
-        } else if preview_ready {
+            ));
+        }
+        if preview_ready {
             let sentence = self
                 .previews
                 .get(&job.id)
@@ -1483,122 +2257,76 @@ impl App {
                     _ => None,
                 })
                 .unwrap_or_default();
-            Some(("Preview ready".into(), sentence, "Review\u{2026}", false))
-        } else if let Some(b) = block_banner {
-            let button = match b.reason {
-                BlockReason::TooManyDeletes => "Review Deletions...",
-                BlockReason::UnsafeLocalPath => "Edit Job...",
-                _ => "Review and Re-baseline...",
+            return Some(spec(
+                BannerKind::Warning,
+                "Preview ready",
+                sentence,
+                "Review\u{2026}",
+            ));
+        }
+        if let Some(b) = block {
+            let action = match b.reason {
+                BlockReason::TooManyDeletes => "Review Deletions\u{2026}",
+                BlockReason::UnsafeLocalPath => "Edit Job\u{2026}",
+                _ => "Review and Re-baseline\u{2026}",
             };
             // A pending first or post-filter review is a decision, not a failure.
-            let failure = !matches!(
+            let kind = if matches!(
                 b.reason,
                 BlockReason::NeedsBaseline | BlockReason::FiltersChanged
-            );
-            Some((
-                b.reason.title().to_string(),
-                format!("{}\n\n{}", b.message, b.reason.advice()),
-                button,
-                failure,
-            ))
-        } else if view.is_some_and(|v| v.status == JobStatus::AuthExpired) {
-            Some((
-                "Google authorization expired".into(),
+            ) {
+                BannerKind::Warning
+            } else {
+                BannerKind::Error
+            };
+            return Some(spec(
+                kind,
+                b.reason.title(),
+                format!("{} {}", b.message, b.reason.advice()),
+                action,
+            ));
+        }
+        let v = view?;
+        if v.status == JobStatus::AuthExpired {
+            return Some(spec(
+                BannerKind::Error,
+                "Account needs reconnecting",
                 format!(
-                    "rclone can no longer access \"{}\". Re-authorize it in your browser.",
+                    "Google no longer accepts the sign-in for \u{201c}{}\u{201d}. Reconnect it in your browser.",
                     job.remote
                 ),
-                "Re-authorize...",
-                true,
-            ))
-        } else if view.is_some_and(|v| v.stalled) {
-            Some((
-                "The sync is not making progress".into(),
+                "Reconnect\u{2026}",
+            ));
+        }
+        if v.stalled {
+            return Some(spec(
+                BannerKind::Warning,
+                "The sync is not making progress",
                 format!(
                     "No transfer progress for {} minutes.",
                     self.cfg.settings.stall_timeout_minutes
                 ),
                 "Restart Now",
-                false,
-            ))
-        } else {
-            None
-        };
-        d.alert.set_visible(alert.is_some());
-        if let Some((title, text, button, error)) = alert {
-            d.alert_title.set_label(&title);
-            d.alert_text.set_label(&text);
-            d.alert_button.set_label(button);
-            // Cancelling is not the suggested next step; reviewing is.
-            if previewing {
-                d.alert_button.remove_css_class("suggested-action");
-            } else {
-                d.alert_button.add_css_class("suggested-action");
-            }
-            if error {
-                d.alert.add_css_class("error");
-            } else {
-                d.alert.remove_css_class("error");
-            }
+            ));
         }
+        if self.state_of(&job.id) == DisplayState::Error {
+            let failures = v.state.consecutive_failures;
+            let mut text = failure_sentence(Some(v));
+            if failures > 1 {
+                text.push_str(&format!(" {failures} runs in a row have failed."));
+            }
+            return Some(spec(
+                BannerKind::Error,
+                &self.state_text(&job.id),
+                text,
+                "Retry",
+            ));
+        }
+        None
+    }
 
-        // Facts.
-        let running = view.is_some_and(|v| v.running);
-        d.f_last
-            .set_label(&format_time(view.and_then(|v| v.last_success)));
-        d.f_next.set_label(&if paused {
-            "Paused".to_string()
-        } else if running {
-            "Running now".to_string()
-        } else if block.is_some() {
-            "Waiting for review".to_string()
-        } else {
-            match view.and_then(|v| v.next_run) {
-                Some(t) => format_time(Some(t)),
-                None if view.is_some_and(|v| !v.timer_enabled) => "Timer inactive".into(),
-                None => "Not scheduled".into(),
-            }
-        });
-        let stats = view.and_then(|v| v.stats.as_ref());
-        match stats.filter(|_| running) {
-            Some(s) => {
-                d.f_speed.set_label(&format!("{}/s", human_bytes(s.speed)));
-                let eta = s
-                    .eta
-                    .map(|e| format!(", ETA {}", human_duration(e)))
-                    .unwrap_or_default();
-                d.f_progress.set_label(&format!(
-                    "{}/{} files, {} of {}{eta}",
-                    s.transfers,
-                    s.total_transfers,
-                    human_bytes(s.bytes as f64),
-                    human_bytes(s.total_bytes as f64)
-                ));
-            }
-            None => {
-                d.f_speed.set_label(if running {
-                    "Starting..."
-                } else {
-                    "Not syncing"
-                });
-                d.f_progress.set_label(if running {
-                    "Comparing listings..."
-                } else {
-                    "Not syncing"
-                });
-            }
-        }
-        let failures = view.map(|v| v.state.consecutive_failures).unwrap_or(0);
-        d.f_errors.set_label(
-            &match (running, view.map(|v| v.errors).unwrap_or(0), failures) {
-                (true, e, _) => format!("{e} in this run"),
-                (false, _, 0) => "None".into(),
-                (false, _, n) => {
-                    format!("{n} failed run{} in a row", if n == 1 { "" } else { "s" })
-                }
-            },
-        );
-        d.f_watch.set_label(&if !job.watch_enabled {
+    fn watch_text(&self, job: &Job) -> String {
+        if !job.watch_enabled {
             "Off (timer only)".to_string()
         } else if let Some(p) = self.watch_problems.get(&job.id) {
             format!("Problem: {p}")
@@ -1608,129 +2336,29 @@ impl App {
             } else {
                 ""
             };
-            format!(
-                "Watching {} folders, {}s debounce{pending}",
-                wt.watched_dir_count(),
-                job.debounce_secs
-            )
+            format!("Watching {} folders{pending}", wt.watched_dir_count())
         } else {
             "Not running (local folder missing?)".into()
+        }
+    }
+
+    /// Gates for the job header, its menu and the overview row menu. A running or
+    /// ready preview hides Preview Changes so only Cancel or Review competes.
+    fn gates(&self, id: &str) -> JobGates {
+        let view = self.views.get(id);
+        let store = self.store();
+        let previewing = self.previews.is_previewing(id);
+        let mut g = job_gates(GateInput {
+            known: view.is_some(),
+            running: view.is_some_and(|v| v.running),
+            previewing,
+            paused: store.is_paused(id),
+            blocked: store.blocked(id).is_some() || view.is_some_and(|v| v.block.is_some()),
         });
-
-        // Buttons.
-        d.sync_btn
-            .set_sensitive(!running && !previewing && block.is_none() && !paused);
-        d.sync_btn.set_tooltip_text(Some(if running {
-            "A sync is already running"
-        } else if previewing {
-            "A preview is running"
-        } else if block.is_some() {
-            "Review the changes first"
-        } else if paused {
-            "The folder is paused"
-        } else {
-            "Sync this folder now"
-        }));
-        d.dry_btn.set_sensitive(!running);
-        // Hide the whole FlowBox cell so no gap is left behind.
-        if let Some(cell) = d.dry_btn.parent() {
-            cell.set_visible(!previewing && !preview_ready);
+        if previewing || self.preview_ready(id) {
+            g.preview = false;
         }
-        if paused {
-            d.pause_btn
-                .set_content("Resume", "media-playback-start-symbolic");
-        } else {
-            d.pause_btn
-                .set_content("Pause", "media-playback-pause-symbolic");
-        }
-        d.stop_btn.set_sensitive(running);
-        d.restart_btn.set_sensitive(running);
-
-        // Live transfers.
-        ui::clear_list(&d.transfers);
-        if let Some(s) = stats.filter(|_| running) {
-            for t in &s.transferring {
-                let name = gtk::Label::builder()
-                    .label(&t.name)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                    .build();
-                let bar = gtk::ProgressBar::builder()
-                    .fraction((t.percentage as f64 / 100.0).clamp(0.0, 1.0))
-                    .valign(gtk::Align::Center)
-                    .width_request(140)
-                    .build();
-                let eta = t
-                    .eta
-                    .map(|e| format!(", {}", human_duration(e)))
-                    .unwrap_or_default();
-                let info = gtk::Label::new(Some(&format!(
-                    "{}%  {}/s{eta}",
-                    t.percentage,
-                    human_bytes(t.speed)
-                )));
-                info.add_css_class("dim-label");
-                info.add_css_class("numeric");
-                let hb = gtk::Box::builder()
-                    .spacing(12)
-                    .margin_start(10)
-                    .margin_end(10)
-                    .margin_top(6)
-                    .margin_bottom(6)
-                    .build();
-                hb.append(&name);
-                hb.append(&bar);
-                hb.append(&info);
-                d.transfers.append(&hb);
-            }
-        }
-
-        // Completed this run: files from the running sync.
-        ui::clear_list(&d.recent);
-        let transferred = view.map(|v| v.transferred.as_slice()).unwrap_or_default();
-        d.recent_box.set_visible(running);
-        if running {
-            for t in transferred.iter().take(30) {
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(&t.name).as_str())
-                    .subtitle(if t.error.is_empty() {
-                        human_bytes(t.size as f64)
-                    } else {
-                        "Could not be copied (details in View Log)".to_string()
-                    })
-                    .build();
-                row.add_prefix(&gtk::Image::from_icon_name(if t.error.is_empty() {
-                    "object-select-symbolic"
-                } else {
-                    "dialog-error-symbolic"
-                }));
-                d.recent.append(&row);
-            }
-        }
-        ui::clear_list(&d.history);
-        if let Some(v) = view {
-            for r in v
-                .state
-                .history
-                .iter()
-                .rev()
-                .take(if running { 5 } else { 15 })
-            {
-                let (icon, sub) = history_line(r);
-                let row = adw::ActionRow::builder()
-                    .title(r.kind.label())
-                    .subtitle(gtk::glib::markup_escape_text(&sub).as_str())
-                    .subtitle_lines(3)
-                    .build();
-                let img = gtk::Image::from_icon_name(icon);
-                if r.outcome == Outcome::Failed {
-                    img.add_css_class("state-error");
-                }
-                row.add_prefix(&img);
-                d.history.append(&row);
-            }
-        }
+        g
     }
 
     /// The background task strip: hidden when nothing runs, one chip for one task, a
@@ -1808,10 +2436,14 @@ impl App {
         }
     }
 
-    /// Activity: every job's run history, newest first, in plain words.
+    /// Activity: run history in plain words, newest first, for every job or one.
     fn render_activity(&mut self, w: &mut AppWidgets) {
+        let filter = self.activity_filter.clone();
         let mut runs: Vec<(&str, &RunRecord)> = Vec::new();
         for job in &self.cfg.jobs {
+            if filter.as_deref().is_some_and(|f| f != job.id) {
+                continue;
+            }
             if let Some(v) = self.views.get(&job.id) {
                 for r in &v.state.history {
                     runs.push((job.display_label(), r));
@@ -1820,27 +2452,31 @@ impl App {
         }
         runs.sort_by_key(|a| std::cmp::Reverse(a.1.finished));
         runs.truncate(100);
-        let key = format!("{}|{:?}", runs.len(), runs.first().map(|r| r.1.finished));
+        let key = format!(
+            "{:?}|{}|{:?}",
+            filter,
+            runs.len(),
+            runs.first().map(|r| r.1.finished)
+        );
+        w.act.title.set_label(&match &filter {
+            Some(id) => format!("Activity for {}", self.label_of(id)),
+            None => "Recent activity".to_string(),
+        });
+        w.act
+            .stack
+            .set_visible_child_name(if runs.is_empty() { "empty" } else { "list" });
         if key == self.activity_key {
             return;
         }
         self.activity_key = key;
-        ui::clear_list(&w.activity);
+        ui::clear_list(&w.act.list);
         for (label, r) in runs {
-            let (icon, sub) = history_line(r);
-            let row = adw::ActionRow::builder()
-                .title(
-                    gtk::glib::markup_escape_text(&format!("{label}: {}", r.kind.label())).as_str(),
-                )
-                .subtitle(gtk::glib::markup_escape_text(&sub).as_str())
-                .subtitle_lines(3)
-                .build();
-            let img = gtk::Image::from_icon_name(icon);
-            if r.outcome == Outcome::Failed {
-                img.add_css_class("state-error");
-            }
-            row.add_prefix(&img);
-            w.activity.append(&row);
+            let title = if filter.is_some() {
+                r.kind.label().to_string()
+            } else {
+                format!("{label}: {}", r.kind.label())
+            };
+            w.act.list.append(&history_row(&title, r));
         }
     }
 }
@@ -1890,9 +2526,38 @@ impl ContentButton for gtk::Button {
 
 fn section(title: &str, child: &impl IsA<gtk::Widget>) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.append(&ui::heading(title));
+    let h = ui::heading(title);
+    h.add_css_class("section-heading");
+    b.append(&h);
     b.append(child);
     b
+}
+
+/// A section whose heading carries a flat link button at its end ("View All").
+fn section_with_link(
+    title: &str,
+    link: &str,
+    child: &impl IsA<gtk::Widget>,
+    on_link: impl Fn() + 'static,
+) -> gtk::Box {
+    let h = ui::heading(title);
+    h.add_css_class("section-heading");
+    h.set_hexpand(true);
+    let l = gtk::Button::with_label(link);
+    l.add_css_class("flat");
+    l.connect_clicked(move |_| on_link());
+    let head = gtk::Box::builder().spacing(6).build();
+    head.append(&h);
+    head.append(&l);
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    b.append(&head);
+    b.append(child);
+    b
+}
+
+/// Marker file that remembers the dismissed no-tray notice.
+fn tray_notice_marker(paths: &AppPaths) -> PathBuf {
+    paths.config_dir.join("tray-notice-dismissed")
 }
 
 fn boxed_list(placeholder: &str) -> gtk::ListBox {
@@ -2115,25 +2780,60 @@ impl Component for App {
                 });
             });
         }
+        let brand = gtk::Box::builder().spacing(8).build();
+        let brand_icon = gtk::Image::from_icon_name(APP_ID);
+        brand_icon.set_pixel_size(20);
+        brand.append(&brand_icon);
+        let brand_label = gtk::Label::new(Some(DISPLAY_NAME));
+        brand_label.add_css_class("heading");
+        brand.append(&brand_label);
         let sidebar_header = adw::HeaderBar::builder()
-            .title_widget(&adw::WindowTitle::new(DISPLAY_NAME, ""))
+            .title_widget(&brand)
             .show_end_title_buttons(false)
             .build();
         let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar_box.set_width_request(250);
+        // Children such as the section heading expand; the sidebar itself must not.
+        sidebar_box.set_hexpand(false);
         sidebar_box.append(&sidebar_header);
         sidebar_box.append(&sidebar_scroll);
         sidebar_box.append(&nav_bottom);
 
-        // Dashboard.
+        // Job page: header with paths, Sync Now and the job menu, one banner, the
+        // status card, transfers and this job's recent activity.
         let title = gtk::Label::builder().xalign(0.0).wrap(true).build();
         title.add_css_class("title-1");
-        let subtitle = gtk::Label::builder()
+        let paths_label = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .selectable(true)
             .build();
-        subtitle.add_css_class("dim-label");
+        paths_label.add_css_class("dim-label");
+        let titles = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        titles.set_hexpand(true);
+        titles.append(&title);
+        titles.append(&paths_label);
+        let sync_btn = button("Sync Now", "view-refresh-symbolic", &tx, || AppMsg::SyncNow);
+        sync_btn.add_css_class("suggested-action");
+        sync_btn.set_valign(gtk::Align::Center);
+        let job_menu = JobMenu::new(&tx, "");
+        let job_menu_btn = job_menu.button(false, "More actions for this folder");
+        let head_actions = gtk::Box::builder()
+            .spacing(6)
+            .valign(gtk::Align::Start)
+            .build();
+        head_actions.append(&sync_btn);
+        head_actions.append(&job_menu_btn);
+        let head = gtk::Box::builder().spacing(12).build();
+        head.append(&titles);
+        head.append(&head_actions);
+        let sync_reason = ui::dim_label("");
+        sync_reason.add_css_class("caption");
+        sync_reason.set_xalign(1.0);
+        sync_reason.set_visible(false);
+        let job_banner = Banner::new(&tx);
+
         let status_icon = gtk::Image::builder()
             .pixel_size(32)
             .icon_name("content-loading-symbolic")
@@ -2148,95 +2848,47 @@ impl Component for App {
         let status_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         status_text.append(&headline);
         status_text.append(&detail);
-        let status_box = gtk::Box::builder().spacing(12).build();
-        status_box.append(&status_icon);
-        status_box.append(&status_text);
-
-        let alert_title = ui::heading("");
-        let alert_text = ui::label("");
-        alert_text.set_selectable(true);
-        let alert_button = gtk::Button::builder().halign(gtk::Align::Start).build();
-        alert_button.add_css_class("suggested-action");
-        alert_button.add_css_class("pill");
-        {
-            let tx = tx.clone();
-            alert_button.connect_clicked(move |_| tx.emit(AppMsg::AlertAction));
-        }
-        let alert = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        alert.add_css_class("alert-box");
-        alert.append(&alert_title);
-        alert.append(&alert_text);
-        alert.append(&alert_button);
-        alert.set_visible(false);
-
+        let status_top = gtk::Box::builder().spacing(12).build();
+        status_top.append(&status_icon);
+        status_top.append(&status_text);
+        let progress = gtk::ProgressBar::builder().visible(false).build();
         let grid = gtk::Grid::builder()
             .column_spacing(24)
             .row_spacing(12)
             .column_homogeneous(true)
             .build();
-        grid.set_hexpand(false);
         let f_last = fact(&grid, 0, 0, "Last successful sync");
         let f_next = fact(&grid, 0, 1, "Next scheduled run");
-        let f_speed = fact(&grid, 0, 2, "Current speed");
-        let f_progress = fact(&grid, 1, 0, "Progress");
-        let f_errors = fact(&grid, 1, 1, "Errors");
-        let f_watch = fact(&grid, 1, 2, "File watcher");
-
-        let sync_btn = button("Sync Now", "view-refresh-symbolic", &tx, || AppMsg::SyncNow);
-        sync_btn.add_css_class("suggested-action");
-        let dry_btn = button("Preview Changes", "system-search-symbolic", &tx, || {
-            AppMsg::DryRun
-        });
-        let pause_btn = button("Pause", "media-playback-pause-symbolic", &tx, || {
-            AppMsg::TogglePause
-        });
-        let stop_btn = button("Stop", "process-stop-symbolic", &tx, || AppMsg::StopRun);
-        let restart_btn = button("Restart", "view-refresh-symbolic", &tx, || {
-            AppMsg::RestartNow
-        });
-        // One wrapping row so the page still fits a narrow window.
-        let delete_btn = button("Delete", "user-trash-symbolic", &tx, || AppMsg::DeleteJob);
-        delete_btn.add_css_class("destructive-action");
-        let actions = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .column_spacing(8)
-            .row_spacing(8)
-            .min_children_per_line(1)
-            .max_children_per_line(12)
-            .homogeneous(false)
+        let f_watch = fact(&grid, 0, 2, "File watching");
+        let active_grid = gtk::Grid::builder()
+            .column_spacing(24)
+            .row_spacing(12)
+            .column_homogeneous(true)
+            .visible(false)
             .build();
-        for b in [
-            sync_btn.clone(),
-            dry_btn.clone(),
-            pause_btn.clone(),
-            stop_btn.clone(),
-            restart_btn.clone(),
-            button("Exclusions...", "view-list-symbolic", &tx, || {
-                AppMsg::EditFilters
-            }),
-            button("Edit Job...", "document-edit-symbolic", &tx, || {
-                AppMsg::EditJob
-            }),
-            button("Open Folder", "folder-open-symbolic", &tx, || {
-                AppMsg::OpenLocal
-            }),
-            button("Open in Drive", "web-browser-symbolic", &tx, || {
-                AppMsg::OpenRemote
-            }),
-            button("View Log", "text-x-generic-symbolic", &tx, || {
-                AppMsg::ViewLog
-            }),
-            delete_btn,
-        ] {
-            actions.append(&b);
-        }
+        let f_bytes = fact(&active_grid, 0, 0, "Transferred");
+        let f_speed = fact(&active_grid, 0, 1, "Speed");
+        let f_eta = fact(&active_grid, 0, 2, "Time left");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        card.add_css_class("card");
+        card.add_css_class("status-card");
+        card.append(&status_top);
+        card.append(&progress);
+        card.append(&active_grid);
+        card.append(&grid);
 
         let transfers = boxed_list("No active transfers");
-        let transfers_box = section("Live Transfers", &transfers);
+        let transfers_box = section("Live transfers", &transfers);
+        transfers_box.set_visible(false);
         let recent = boxed_list("Nothing transferred yet in this run");
-        let recent_box = section("Completed in This Run", &recent);
+        let recent_box = section("Completed this run", &recent);
+        recent_box.set_visible(false);
         let history = boxed_list("No runs yet");
-        let history_box = section("Run History", &history);
+        let history_box = section_with_link("Activity", "View All", &history, {
+            let tx = tx.clone();
+            let menu_id = job_menu.id.clone();
+            move || tx.emit(AppMsg::ShowActivity(Some(menu_id.borrow().clone())))
+        });
 
         let dash = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -2246,15 +2898,13 @@ impl Component for App {
             .margin_start(24)
             .margin_end(24)
             .build();
-        let titles = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        titles.append(&title);
-        titles.append(&subtitle);
+        let head_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        head_box.append(&head);
+        head_box.append(&sync_reason);
         for wdg in [
-            titles.upcast_ref::<gtk::Widget>(),
-            status_box.upcast_ref(),
-            alert.upcast_ref(),
-            grid.upcast_ref(),
-            actions.upcast_ref(),
+            head_box.upcast_ref::<gtk::Widget>(),
+            job_banner.bx.upcast_ref(),
+            card.upcast_ref(),
             transfers_box.upcast_ref(),
             recent_box.upcast_ref(),
             history_box.upcast_ref(),
@@ -2266,10 +2916,11 @@ impl Component for App {
             .child(&clamp)
             .vexpand(true)
             .hexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
 
         let empty_btn = button("Add Sync Folder", "list-add-symbolic", &tx, || {
-            AppMsg::NewJob
+            AppMsg::EmptyAction
         });
         empty_btn.add_css_class("suggested-action");
         empty_btn.add_css_class("pill");
@@ -2277,7 +2928,6 @@ impl Component for App {
         let empty = adw::StatusPage::builder()
             .icon_name("folder-remote-symbolic")
             .title("No Sync Folders Yet")
-            .description("A sync folder keeps a folder on this computer and a Google Drive folder in sync both ways. You choose what stays out.")
             .child(&empty_btn)
             .build();
 
@@ -2296,6 +2946,7 @@ impl Component for App {
         let ov_head = gtk::Box::builder().spacing(18).build();
         ov_head.append(&ov_icon);
         ov_head.append(&ov_text);
+        let ov_banner = Banner::new(&tx);
         let ov_list = boxed_list("No sync folders");
         ov_list.set_selection_mode(gtk::SelectionMode::None);
         {
@@ -2304,6 +2955,11 @@ impl Component for App {
                 tx.emit(AppMsg::Navigate(Page::Job(row.widget_name().to_string())));
             });
         }
+        let ov_recent = boxed_list("No activity yet");
+        let ov_recent_box = section_with_link("Recent activity", "View All", &ov_recent, {
+            let tx = tx.clone();
+            move || tx.emit(AppMsg::ShowActivity(None))
+        });
         let ov_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(24)
@@ -2313,7 +2969,9 @@ impl Component for App {
             .margin_end(24)
             .build();
         ov_box.append(&ov_head);
+        ov_box.append(&ov_banner.bx);
         ov_box.append(&section("Sync folders", &ov_list));
+        ov_box.append(&ov_recent_box);
         let ov_scroll = gtk::ScrolledWindow::builder()
             .child(
                 &adw::Clamp::builder()
@@ -2326,7 +2984,20 @@ impl Component for App {
             .build();
 
         // Activity page.
-        let activity = boxed_list("No activity yet");
+        let act_list = boxed_list("No activity yet");
+        let act_title = ui::heading("Recent activity");
+        act_title.add_css_class("section-heading");
+        let act_list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        act_list_box.append(&act_title);
+        act_list_box.append(&act_list);
+        let act_empty = adw::StatusPage::builder()
+            .icon_name("document-open-recent-symbolic")
+            .title("No Activity Yet")
+            .description("Finished syncs and their results show up here.")
+            .build();
+        let act_stack = gtk::Stack::new();
+        act_stack.add_named(&act_list_box, Some("list"));
+        act_stack.add_named(&act_empty, Some("empty"));
         let act_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(18)
@@ -2335,7 +3006,7 @@ impl Component for App {
             .margin_start(24)
             .margin_end(24)
             .build();
-        act_box.append(&section("Recent activity", &activity));
+        act_box.append(&act_stack);
         let act_scroll = gtk::ScrolledWindow::builder()
             .child(
                 &adw::Clamp::builder()
@@ -2353,6 +3024,31 @@ impl Component for App {
         stack.add_named(&ov_scroll, Some("overview"));
         stack.add_named(&dash_scroll, Some("job"));
         stack.add_named(&act_scroll, Some("activity"));
+
+        // Informational, dismissible notice when there is no tray but closing hides.
+        let tray_text = ui::label(
+            "GDrive RS will continue running in the background when closed. Reopen it from your application launcher.",
+        );
+        tray_text.set_hexpand(true);
+        let tray_close = gtk::Button::from_icon_name("window-close-symbolic");
+        tray_close.add_css_class("flat");
+        tray_close.add_css_class("circular");
+        tray_close.set_valign(gtk::Align::Center);
+        tray_close.set_tooltip_text(Some("Dismiss"));
+        tray_close.update_property(&[gtk::accessible::Property::Label("Dismiss this notice")]);
+        {
+            let tx = tx.clone();
+            tray_close.connect_clicked(move |_| tx.emit(AppMsg::DismissTrayNotice));
+        }
+        let tray_bar = gtk::Box::builder().spacing(12).visible(false).build();
+        tray_bar.add_css_class("alert-box");
+        tray_bar.add_css_class("info");
+        tray_bar.set_margin_start(12);
+        tray_bar.set_margin_end(12);
+        tray_bar.set_margin_top(12);
+        tray_bar.append(&gtk::Image::from_icon_name("dialog-information-symbolic"));
+        tray_bar.append(&tray_text);
+        tray_bar.append(&tray_close);
 
         let sys_banner_text = ui::label("");
         let sys_banner = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2385,6 +3081,7 @@ impl Component for App {
         content_box.set_width_request(360);
         content_box.append(&content_header);
         content_box.append(&sys_banner);
+        content_box.append(&tray_bar);
         content_box.append(&stack);
         content_box.append(&strip_bar);
 
@@ -2520,10 +3217,16 @@ impl Component for App {
                         }
                         Ok(())
                     });
-                CmdMsg::Startup { version, reconcile }
+                let remotes = remote::list_remotes(&cfg).ok().map(|r| !r.is_empty());
+                CmdMsg::Startup {
+                    version,
+                    reconcile,
+                    remotes,
+                }
             });
         }
 
+        let tray_notice_dismissed = tray_notice_marker(&paths).exists();
         let mut model = App {
             page: Page::Overview,
             selected: cfg.jobs.first().map(|j| j.id.clone()),
@@ -2546,6 +3249,9 @@ impl Component for App {
             rclone_version: None,
             list_dirty: true,
             activity_key: String::new(),
+            activity_filter: None,
+            has_remotes: None,
+            tray_notice_dismissed,
             hide_on_close,
             previews: PreviewManager::default(),
             review_windows: HashMap::new(),
@@ -2566,8 +3272,11 @@ impl Component for App {
             job_list,
             job_rows: HashMap::new(),
             stack,
+            empty,
+            empty_btn,
             sys_banner,
             sys_banner_text,
+            tray_bar,
             strip: TaskStrip {
                 bar: strip_bar,
                 ids: Vec::new(),
@@ -2578,35 +3287,44 @@ impl Component for App {
                 icon: ov_icon,
                 headline: ov_headline,
                 subline: ov_subline,
+                banner: ov_banner,
                 list: ov_list,
                 rows: HashMap::new(),
+                extras: HashMap::new(),
+                recent: ov_recent,
+                recent_key: String::new(),
             },
-            activity,
+            act: ActivityPage {
+                title: act_title,
+                stack: act_stack,
+                list: act_list,
+            },
             d: Dashboard {
                 title,
-                subtitle,
+                paths: paths_label,
+                sync_btn,
+                sync_reason,
+                menu: job_menu,
+                banner: job_banner,
                 status_icon,
                 headline,
                 detail,
-                alert,
-                alert_title,
-                alert_text,
-                alert_button,
+                progress,
                 f_last,
                 f_next,
-                f_speed,
-                f_progress,
-                f_errors,
                 f_watch,
-                sync_btn,
-                dry_btn,
-                pause_btn,
-                stop_btn,
-                restart_btn,
+                active_grid,
+                f_bytes,
+                f_speed,
+                f_eta,
+                transfers_box,
                 transfers,
+                transfer_rows: Vec::new(),
                 recent_box,
                 recent,
+                recent_key: String::new(),
                 history,
+                history_key: String::new(),
             },
         };
         model.render(&mut widgets, &sender);
@@ -2665,7 +3383,12 @@ impl Component for App {
                     self.handle_alert(a, widgets);
                 }
             }
-            CmdMsg::Startup { version, reconcile } => {
+            CmdMsg::Startup {
+                version,
+                reconcile,
+                remotes,
+            } => {
+                self.has_remotes = remotes;
                 let mut problems = Vec::new();
                 match version {
                     Ok(v) => self.rclone_version = Some(v),
