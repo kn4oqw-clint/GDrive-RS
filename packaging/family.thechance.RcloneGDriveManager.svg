@@ -1,18 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#62a0ea"/>
-      <stop offset="1" stop-color="#1c71d8"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
-  <!-- cloud -->
-  <path d="M40 86h50a17 17 0 0 0 1.5-33.9A24 24 0 0 0 46 47.5 19.5 19.5 0 0 0 40 86z" fill="#ffffff"/>
-  <!-- two-way arrows -->
-  <g fill="none" stroke="#1c71d8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M52 62h26"/>
-    <path d="M70 54l8 8-8 8"/>
-    <path d="M78 76H52"/>
-    <path d="M60 68l-8 8 8 8"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Network folder: a folder holding a server panel, joined to a network node.
+       White fills keep it readable on dark menus and panels. -->
+  <g fill="#ffffff" stroke="#1e1e1e" stroke-linecap="round" stroke-linejoin="round">
+    <!-- folder with tab -->
+    <path d="M52 40 H178 L212 88 H460 V356 H52 Z" stroke-width="22"/>
+    <path d="M52 148 H460" fill="none" stroke-width="22"/>
+    <!-- server panel with two rows -->
+    <rect x="158" y="190" width="196" height="130" rx="10" stroke-width="18"/>
+    <path d="M158 255 H354" fill="none" stroke-width="18"/>
+    <g fill="none" stroke-width="22">
+      <path d="M190 222 H204 M233 222 H247 M276 222 H322"/>
+      <path d="M190 288 H204 M233 288 H247 M276 288 H322"/>
+    </g>
+    <!-- network stem, node and line; a white edge behind keeps them visible on dark panels -->
+    <path d="M256 367 V408 M128 440 H222 M290 440 H384" fill="none" stroke="#ffffff" stroke-width="30"/>
+    <path d="M256 356 V408" fill="none" stroke-width="18"/>
+    <path d="M128 440 H222 M290 440 H384" fill="none" stroke-width="18"/>
+    <circle cx="256" cy="440" r="32" stroke-width="18"/>
   </g>
 </svg>
