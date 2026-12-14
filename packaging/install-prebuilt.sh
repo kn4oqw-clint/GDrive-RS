@@ -17,6 +17,19 @@ install -Dm644 "$APP_ID.svg" "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg"
 mkdir -p "$DATA/applications"
 sed "s|^Exec=.*|Exec=$BIN_DIR/rclone-gdrive-manager|" "$APP_ID.desktop" > "$DATA/applications/$APP_ID.desktop"
 update-desktop-database "$DATA/applications" 2>/dev/null || true
-gtk-update-icon-cache -q "$DATA/icons/hicolor" 2>/dev/null || true
+# The user hicolor dir has no index.theme, so gtk-update-icon-cache cannot keep a
+# cache there; a leftover one goes stale and hides a replaced icon. GTK scans the
+# directory without it.
+rm -f "$DATA/icons/hicolor/.icon-theme.cache"
+touch "$DATA/icons/hicolor"
+# Plasma keeps its own icon cache and service database; without a refresh the
+# panel and menu show a blank icon for a newly installed or replaced one.
+rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/icon-cache.kcache"
+for sycoca in kbuildsycoca6 kbuildsycoca5; do
+    if command -v "$sycoca" >/dev/null; then
+        "$sycoca" >/dev/null 2>&1 || true
+        break
+    fi
+done
 
 echo "Installed $BIN_DIR/rclone-gdrive-manager. Start it from the application menu."

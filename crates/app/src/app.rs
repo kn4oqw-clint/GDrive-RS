@@ -1890,13 +1890,19 @@ impl App {
                     Err(e) => error_toast(widgets, "Could not apply settings", &e),
                 }
             }
-            AppMsg::ManageRemotes => {
-                dialogs::remote_setup::open(window, &self.cfg, None, sender.input_sender().clone())
-            }
+            AppMsg::ManageRemotes => dialogs::remote_setup::open(
+                window,
+                &self.cfg,
+                dialogs::remote_setup::Mode::New,
+                sender.input_sender().clone(),
+            ),
             AppMsg::Reauthorize(remote) => dialogs::remote_setup::open(
                 window,
                 &self.cfg,
-                remote,
+                remote.map_or(
+                    dialogs::remote_setup::Mode::New,
+                    dialogs::remote_setup::Mode::Reauth,
+                ),
                 sender.input_sender().clone(),
             ),
             AppMsg::RemoteAuthorized(name) => {
@@ -2513,15 +2519,13 @@ impl App {
         }
         if let Some(b) = block {
             let action = match b.reason {
-                BlockReason::TooManyDeletes => "Review Deletions\u{2026}",
-                BlockReason::UnsafeLocalPath => "Edit Job\u{2026}",
                 BlockReason::NeedsBaseline if self.wants_choose(&job.id) => {
                     "Choose Folders\u{2026}"
                 }
                 BlockReason::NeedsBaseline if !self.store().load(&job.id).baseline_established => {
                     "Review First Sync\u{2026}"
                 }
-                _ => "Review and Re-sync\u{2026}",
+                r => r.action_label(),
             };
             // A pending first or post-filter review is a decision, not a failure.
             let kind = if matches!(
