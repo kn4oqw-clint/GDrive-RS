@@ -21,6 +21,69 @@ pub struct Transferring {
     #[serde(rename = "speedAvg")]
     pub speed_avg: f64,
     pub eta: Option<f64>,
+    /// Source and destination of the copy. Newer rclone versions report them; older
+    /// ones leave them empty and the direction is unknown.
+    #[serde(rename = "srcFs")]
+    pub src_fs: String,
+    #[serde(rename = "dstFs")]
+    pub dst_fs: String,
+}
+
+impl Transferring {
+    pub fn direction(&self) -> Direction {
+        direction(&self.src_fs, &self.dst_fs)
+    }
+}
+
+/// Which way a file moves, from the source and destination rclone reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Upload,
+    Download,
+    Unknown,
+}
+
+impl Direction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Direction::Upload => "Uploading",
+            Direction::Download => "Downloading",
+            Direction::Unknown => "Copying",
+        }
+    }
+    pub fn done_label(self) -> &'static str {
+        match self {
+            Direction::Upload => "Uploaded",
+            Direction::Download => "Downloaded",
+            Direction::Unknown => "Copied",
+        }
+    }
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Direction::Upload => "go-up-symbolic",
+            Direction::Download => "go-down-symbolic",
+            Direction::Unknown => "document-send-symbolic",
+        }
+    }
+}
+
+/// Upload when a local path is copied to a remote ("name:path"), download for the
+/// reverse, unknown when rclone did not say.
+pub fn direction(src_fs: &str, dst_fs: &str) -> Direction {
+    fn remote(fs: &str) -> bool {
+        !fs.starts_with('/')
+            && fs
+                .split_once(':')
+                .is_some_and(|(name, _)| !name.contains('/'))
+    }
+    if src_fs.is_empty() || dst_fs.is_empty() {
+        return Direction::Unknown;
+    }
+    match (remote(src_fs), remote(dst_fs)) {
+        (false, true) => Direction::Upload,
+        (true, false) => Direction::Download,
+        _ => Direction::Unknown,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -67,6 +130,16 @@ pub struct TransferredItem {
     pub checked: bool,
     pub started_at: String,
     pub completed_at: String,
+    #[serde(rename = "srcFs")]
+    pub src_fs: String,
+    #[serde(rename = "dstFs")]
+    pub dst_fs: String,
+}
+
+impl TransferredItem {
+    pub fn direction(&self) -> Direction {
+        direction(&self.src_fs, &self.dst_fs)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -154,6 +227,24 @@ pub fn human_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direction_from_fs_names() {
+        assert_eq!(
+            direction("/home/u/Pictures", "gdrive:Pictures"),
+            Direction::Upload
+        );
+        assert_eq!(
+            direction("gdrive:Pictures", "/home/u/Pictures"),
+            Direction::Download
+        );
+        assert_eq!(direction("", "gdrive:x"), Direction::Unknown);
+        assert_eq!(direction("/a", "/b"), Direction::Unknown);
+        let t: Transferring =
+            serde_json::from_str(r#"{"name":"a","srcFs":"gdrive:{abc}","dstFs":"/home/u/a b"}"#)
+                .unwrap();
+        assert_eq!(t.direction(), Direction::Download);
+    }
 
     /// Captured from rclone v1.60.1 `bisync --rc` mid-transfer.
     pub const STATS_FIXTURE: &str = r#"{

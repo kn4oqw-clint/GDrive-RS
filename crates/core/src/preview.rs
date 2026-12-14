@@ -347,6 +347,107 @@ pub fn rollup(states: &[DisplayState]) -> (String, String) {
     (headline, extras.join(" · "))
 }
 
+/// What a job's state allows right now. The job header, its overflow menu and the
+/// overview row menu all read the same gates, so they never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobGates {
+    /// Sync Now, or the reason it is unavailable.
+    pub sync_now: Result<(), &'static str>,
+    pub preview: bool,
+    pub cancel_preview: bool,
+    /// Show Pause (not paused) or Resume (paused).
+    pub pause: bool,
+    pub resume: bool,
+    pub stop: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GateInput {
+    /// The job's status has been read at least once.
+    pub known: bool,
+    pub running: bool,
+    pub previewing: bool,
+    pub paused: bool,
+    /// A review is pending (the blocked marker). Pause and resume never clear it.
+    pub blocked: bool,
+}
+
+pub fn job_gates(i: GateInput) -> JobGates {
+    let sync_now = if !i.known {
+        Err("Checking this folder\u{2026}")
+    } else if i.running {
+        Err("A sync is already running")
+    } else if i.previewing {
+        Err("A preview is running. Sync when it finishes.")
+    } else if i.blocked {
+        Err("Review the changes before this folder can sync")
+    } else if i.paused {
+        Err("This folder is paused. Resume it to sync.")
+    } else {
+        Ok(())
+    };
+    JobGates {
+        sync_now,
+        preview: !i.running,
+        cancel_preview: i.previewing,
+        pause: !i.paused,
+        resume: i.paused,
+        stop: i.running,
+    }
+}
+
+/// The one inline action an overview row offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    None,
+    /// Open the running preview.
+    OpenPreview,
+    /// A pending review: open a valid result or prepare a fresh preview.
+    Review,
+    /// A transient failure: run again (still subject to every gate).
+    Retry,
+    /// The account's authorization expired.
+    Reconnect,
+}
+
+impl RowAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            RowAction::None => "",
+            RowAction::OpenPreview => "View",
+            RowAction::Review => "Review",
+            RowAction::Retry => "Retry",
+            RowAction::Reconnect => "Reconnect",
+        }
+    }
+}
+
+/// A pending review always wins over Retry, so a blocked job never becomes an
+/// ordinary runnable one through a retry, whatever its last error or pause state.
+pub fn row_action(view: Option<&JobView>, previewing: bool, preview_ready: bool) -> RowAction {
+    let Some(v) = view else {
+        return if previewing {
+            RowAction::OpenPreview
+        } else {
+            RowAction::None
+        };
+    };
+    if v.running {
+        return RowAction::None;
+    }
+    if previewing {
+        return RowAction::OpenPreview;
+    }
+    if v.block.is_some() || v.status == JobStatus::Blocked || preview_ready {
+        return RowAction::Review;
+    }
+    match v.status {
+        JobStatus::AuthExpired => RowAction::Reconnect,
+        JobStatus::Offline | JobStatus::Retrying | JobStatus::Error => RowAction::Retry,
+        _ => RowAction::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +669,62 @@ mod tests {
                 "1 preview running".into()
             )
         );
+    }
+
+    #[test]
+    fn gates_keep_reviews_and_pauses_apart() {
+        let base = GateInput {
+            known: true,
+            ..Default::default()
+        };
+        assert_eq!(job_gates(base).sync_now, Ok(()));
+        let blocked_paused = job_gates(GateInput {
+            blocked: true,
+            paused: true,
+            ..base
+        });
+        assert!(blocked_paused.sync_now.unwrap_err().contains("Review"));
+        assert!(blocked_paused.resume && !blocked_paused.pause);
+        // Resuming leaves the block in place, so Sync Now stays unavailable.
+        let resumed = job_gates(GateInput {
+            blocked: true,
+            ..base
+        });
+        assert!(resumed.sync_now.is_err());
+        let running = job_gates(GateInput {
+            running: true,
+            ..base
+        });
+        assert!(running.stop && !running.preview && running.sync_now.is_err());
+        let previewing = job_gates(GateInput {
+            previewing: true,
+            ..base
+        });
+        assert!(previewing.cancel_preview && previewing.sync_now.is_err());
+        assert!(job_gates(GateInput::default()).sync_now.is_err());
+    }
+
+    #[test]
+    fn row_action_never_retries_a_pending_review() {
+        let mut v = view(JobStatus::Offline);
+        assert_eq!(row_action(Some(&v), false, false), RowAction::Retry);
+        v.block = Some(Block {
+            reason: BlockReason::NeedsBaseline,
+            message: String::new(),
+            since: Local::now(),
+        });
+        assert_eq!(row_action(Some(&v), false, false), RowAction::Review);
+        v.status = JobStatus::Paused;
+        assert_eq!(row_action(Some(&v), false, false), RowAction::Review);
+        assert_eq!(row_action(Some(&v), true, false), RowAction::OpenPreview);
+        let auth = view(JobStatus::AuthExpired);
+        assert_eq!(row_action(Some(&auth), false, false), RowAction::Reconnect);
+        let idle = view(JobStatus::Idle);
+        assert_eq!(row_action(Some(&idle), false, false), RowAction::None);
+        assert_eq!(row_action(Some(&idle), false, true), RowAction::Review);
+        let mut running = view(JobStatus::Syncing);
+        running.running = true;
+        running.block = v.block.clone();
+        assert_eq!(row_action(Some(&running), false, false), RowAction::None);
     }
 }
