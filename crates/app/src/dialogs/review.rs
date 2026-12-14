@@ -54,6 +54,9 @@ pub struct ReviewWindow {
     confirm: gtk::Button,
     cancel_preview: gtk::Button,
     rerun: gtk::Button,
+    /// Starts the reviewed run that resolves a failed plain preview.
+    follow_up: gtk::Button,
+    follow_kind: Rc<Cell<Option<RunKind>>>,
     view_log: gtk::Button,
     /// Generation shown in the file list, so it is built once per result.
     filled: Cell<u64>,
@@ -140,10 +143,13 @@ impl ReviewWindow {
         let cancel_preview = gtk::Button::with_label("Cancel Preview");
         cancel_preview.add_css_class("destructive-action");
         let rerun = gtk::Button::with_label("Run a Fresh Preview");
+        let follow_up = gtk::Button::new();
+        follow_up.set_visible(false);
         let view_log = gtk::Button::with_label("View Log");
         view_log.add_css_class("flat");
         let actions = gtk::Box::builder().spacing(8).build();
         actions.append(&cancel_preview);
+        actions.append(&follow_up);
         actions.append(&rerun);
         actions.append(&view_log);
         body.append(&actions);
@@ -185,6 +191,15 @@ impl ReviewWindow {
             let (tx, id) = (tx.clone(), id.clone());
             rerun.connect_clicked(move |_| tx.emit(AppMsg::RerunPreview(id.clone())));
         }
+        let follow_kind: Rc<Cell<Option<RunKind>>> = Rc::new(Cell::new(None));
+        {
+            let (tx, id, follow_kind) = (tx.clone(), id.clone(), follow_kind.clone());
+            follow_up.connect_clicked(move |_| {
+                if let Some(kind) = follow_kind.get() {
+                    tx.emit(AppMsg::StartReview(id.clone(), kind));
+                }
+            });
+        }
         {
             let (tx, id) = (tx, id);
             view_log.connect_clicked(move |_| tx.emit(AppMsg::ViewLogFor(id.clone())));
@@ -204,6 +219,8 @@ impl ReviewWindow {
             confirm,
             cancel_preview,
             rerun,
+            follow_up,
+            follow_kind,
             view_log,
             filled: Cell::new(0),
             generation,
@@ -212,6 +229,8 @@ impl ReviewWindow {
 
     /// Show the job's preview task. `task` is None after it was cancelled or confirmed.
     pub fn update(&self, job_label: &str, task: Option<&PreviewTask>, stale: bool) {
+        self.follow_up.set_visible(false);
+        self.follow_kind.set(None);
         let Some(task) = task else {
             self.title.set_title(job_label);
             self.title.set_subtitle("No preview");
@@ -265,7 +284,28 @@ impl ReviewWindow {
                 self.view_log.set_visible(false);
                 self.confirm.set_sensitive(false);
             }
-            TaskState::Failed { message, offline } => {
+            TaskState::Failed {
+                message,
+                offline,
+                follow_up,
+            } => {
+                // A plain preview that tripped a safety check offers the reviewed
+                // run that resolves it, in this window.
+                if let Some(reason) = follow_up {
+                    let kind = reason.recovery_kind();
+                    self.follow_kind.set(Some(kind));
+                    self.follow_up.set_label(reason.action_label());
+                    for c in ["suggested-action", "destructive-action"] {
+                        self.follow_up.remove_css_class(c);
+                    }
+                    self.follow_up
+                        .add_css_class(if kind == RunKind::ForceDryRun {
+                            "destructive-action"
+                        } else {
+                            "suggested-action"
+                        });
+                    self.follow_up.set_visible(true);
+                }
                 self.status.set_label(message);
                 self.status.add_css_class("status-error");
                 self.summary.set_visible(false);

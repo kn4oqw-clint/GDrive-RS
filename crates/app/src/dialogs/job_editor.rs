@@ -177,6 +177,10 @@ pub fn open(
             ui::run_blocking(
                 move || remote::list_remotes(&cfg),
                 move |r| match r {
+                    // The list reloads whenever the window regains focus, and opening
+                    // the dropdown's popover is itself a focus change. Rebuilding the
+                    // model closes the popover, so leave it alone when nothing changed.
+                    Ok(list) if !list.is_empty() && *remotes.borrow() == list => {}
                     Ok(list) => {
                         let current = remotes
                             .borrow()
@@ -215,7 +219,12 @@ pub fn open(
         let cfg = cfg.clone();
         let tx = tx.clone();
         add_remote.connect_clicked(move |_| {
-            super::remote_setup::open(win.upcast_ref(), &cfg, None, tx.clone());
+            super::remote_setup::open(
+                win.upcast_ref(),
+                &cfg,
+                super::remote_setup::Mode::New,
+                tx.clone(),
+            );
         });
     }
     // Remote list refreshes when this window regains focus (e.g. after adding a remote).
