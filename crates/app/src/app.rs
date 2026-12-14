@@ -28,12 +28,15 @@ use gdrive_sync_core::watcher::{FollowUpQueue, JobWatcher, WatchProblem};
 use gdrive_sync_core::{remote, sysinfo, AppPaths, APP_ID};
 use relm4::{adw, gtk, Component, ComponentParts, ComponentSender, RelmApp};
 
+use crate::choose::ChoosePage;
 use crate::dialogs::review::ReviewWindow;
+use crate::inventory::{InvEvent, Loader as InventoryLoader};
 use crate::poll::{self, PollResult};
 use crate::preview::{Notice, PreviewEvent, PreviewManager, TaskState};
 use crate::tray::{self, TrayHandle};
 use crate::ui::{self, format_time, StatusRow};
 use crate::{dialogs, notify};
+use gdrive_sync_core::inventory::{outside_selection, Selection};
 
 /// Visible name in the header. The binary, desktop ID and paths keep their names.
 pub const DISPLAY_NAME: &str = "GDrive RS";
@@ -66,6 +69,16 @@ pub enum AppMsg {
     DeleteConfirmed(String),
     EditFilters,
     FiltersSaved(String, FilterMode, Vec<FilterRule>),
+    /// Open Choose folders for a job (job id, first sync rather than Exclusions).
+    OpenChoose(String, bool),
+    /// A batch from the background inventory (job id, generation, event).
+    Inventory(String, u64, InvEvent),
+    ChooseConfirm(String),
+    /// Confirmed after a warning that rules which can't round-trip get replaced.
+    ChooseConfirmReplacing(String),
+    ChooseBack(String),
+    ChooseRefresh(String),
+    ChooseAdvanced(String),
     SyncNow,
     DryRun,
     TogglePause,
@@ -166,6 +179,16 @@ pub struct App {
     review_windows: HashMap<String, ReviewWindow>,
     /// Jobs whose units are being removed.
     deleting: Vec<String>,
+    /// The job whose Choose folders page is open (shown in place of its job page).
+    choosing: Option<String>,
+    /// Background inventories by job.
+    loaders: HashMap<String, InventoryLoader>,
+    inventory_generation: u64,
+    /// Jobs whose folders were chosen in this session (their review is the preview).
+    chosen: Vec<String>,
+    /// The ticked selection behind each chosen job's preview, to check the finished
+    /// plan against. Only kept when no advanced pattern rules apply.
+    chosen_selection: HashMap<String, (Selection, String)>,
     _ui_lock: Option<FileLock>,
 }
 
@@ -190,6 +213,7 @@ pub struct AppWidgets {
     ov: OverviewPage,
     act: ActivityPage,
     d: Dashboard,
+    choose: ChoosePage,
 }
 
 struct OverviewPage {
@@ -1032,6 +1056,131 @@ impl App {
         self.refresh_review(id);
     }
 
+    /// A new job (or one with new paths) whose folders have not been chosen yet in
+    /// this session and has no preview: its review starts with Choose folders.
+    fn wants_choose(&self, id: &str) -> bool {
+        self.previews.get(id).is_none()
+            && !self.chosen.iter().any(|c| c == id)
+            && self
+                .store()
+                .blocked(id)
+                .is_some_and(|b| b.reason == BlockReason::NeedsBaseline)
+            && !self.store().load(id).baseline_established
+    }
+
+    /// Prepare preview: save the selection as the job's rules (the existing filter
+    /// path, which forces the reviewed re-baseline) and start the filtered dry run in
+    /// the background. Nothing syncs until the user confirms the review.
+    fn confirm_choice(
+        &mut self,
+        id: &str,
+        replace_ok: bool,
+        sender: &ComponentSender<Self>,
+        widgets: &mut AppWidgets,
+        window: &gtk::Window,
+    ) {
+        let Some((mode, rules, bad, ready, picked, exact)) = widgets.choose.with(id, |d| {
+            let picked = d
+                .kept
+                .is_empty()
+                .then(|| (d.sel.clone(), d.check_filename.clone()));
+            (
+                d.mode,
+                d.rules(),
+                d.verify(),
+                d.folders_ready(),
+                picked,
+                d.exact,
+            )
+        }) else {
+            return;
+        };
+        if !ready {
+            toast(widgets, "Wait for the folder list to load first.");
+            return;
+        }
+        if !bad.is_empty() {
+            error_toast(
+                widgets,
+                "These choices could not be turned into rules",
+                &format!(
+                    "The rules would not match the tree for {}. Nothing was saved.",
+                    bad.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+            return;
+        }
+        if !exact && !replace_ok {
+            let tx = sender.input_sender().clone();
+            let id = id.to_string();
+            ui::confirm(
+                window,
+                "Replace the existing rules?",
+                "Some of this folder\u{2019}s rules can\u{2019}t be shown as checkboxes. Saving rewrites them from the tree, so they may not work exactly as they did. Pattern rules are kept. To keep every rule as written, cancel and use Advanced Rules.",
+                "Replace Rules",
+                true,
+                move || tx.emit(AppMsg::ChooseConfirmReplacing(id.clone())),
+            );
+            return;
+        }
+        let changed = match self.on_filters_saved(id, mode, rules, sender) {
+            Ok(c) => c,
+            Err(e) => {
+                error_toast(widgets, "Could not save what syncs", &e);
+                return;
+            }
+        };
+        if !self.chosen.iter().any(|c| c == id) {
+            self.chosen.push(id.to_string());
+        }
+        match picked {
+            Some(p) => {
+                self.chosen_selection.insert(id.to_string(), p);
+            }
+            None => {
+                self.chosen_selection.remove(id);
+            }
+        }
+        self.choosing = None;
+        self.loaders.remove(id);
+        match self.store().blocked(id) {
+            Some(_) if !changed && (self.preview_ready(id) || self.previews.is_previewing(id)) => {
+                toast(
+                    widgets,
+                    "Nothing changed. The preview for this choice is still current.",
+                );
+            }
+            Some(b) => {
+                let kind = b.reason.recovery_kind();
+                self.start_preview(id, kind, false, sender, widgets, window);
+                toast(
+                    widgets,
+                    "Preparing a preview of what will sync. You can keep using the app.",
+                );
+            }
+            None if changed => toast(widgets, "Saved"),
+            None => toast(widgets, "Nothing changed"),
+        }
+        self.refresh_review(id);
+    }
+
+    /// Planned paths the user left unchecked in Choose folders, if the finished
+    /// preview has any. None when it matches (or there is nothing to compare).
+    fn plan_outside_choice(&self, id: &str) -> Option<Vec<String>> {
+        let (sel, check) = self.chosen_selection.get(id)?;
+        let task = self.previews.get(id)?;
+        let TaskState::Ready(result) = &task.state else {
+            return None;
+        };
+        let off = outside_selection(sel, check, result.changes.iter().map(|c| c.path.as_str()));
+        if off.is_empty() {
+            None
+        } else {
+            eprintln!("preview for {id} plans {} unchecked path(s)", off.len());
+            Some(off)
+        }
+    }
+
     /// A finished preview that still matches the job's inputs and can be reviewed.
     fn preview_ready(&self, id: &str) -> bool {
         self.previews.get(id).is_some_and(|t| {
@@ -1084,6 +1233,18 @@ impl App {
             }
             Some(Notice::Ready(id)) => {
                 let label = self.label_of(&id);
+                if let Some(off) = self.plan_outside_choice(&id) {
+                    error_toast(
+                        widgets,
+                        &format!("{label}: the preview does not match your choice"),
+                        &format!(
+                            "It would sync {} item(s) you left unchecked, such as {}. Nothing has changed and this folder stays paused for review. Check Advanced Rules before you confirm.",
+                            off.len(),
+                            off.first().cloned().unwrap_or_default()
+                        ),
+                    );
+                    return;
+                }
                 let t = adw::Toast::builder()
                     .title(
                         gtk::glib::markup_escape_text(&format!("Preview ready: {label}")).as_str(),
@@ -1219,6 +1380,8 @@ impl App {
                 if self.page != page {
                     self.page = page;
                 }
+                // Leaving keeps the draft; Exclusions or the banner reopen it.
+                self.choosing = None;
                 if widgets.leaflet.is_folded() {
                     widgets.leaflet.set_visible_child(&widgets.content_box);
                 }
@@ -1302,11 +1465,68 @@ impl App {
                 });
             }
             AppMsg::EditFilters => {
-                if let Some(job) = self.selected_job().cloned() {
+                // The same tree as the first sync is the Exclusions editor.
+                if let Some(id) = self.selected.clone() {
+                    sender.input(AppMsg::OpenChoose(id, false));
+                }
+            }
+            AppMsg::OpenChoose(id, first) => {
+                let Some(job) = self.cfg.job(&id).cloned() else {
+                    return;
+                };
+                self.inventory_generation += 1;
+                let generation = self.inventory_generation;
+                widgets.choose.open(&job, first, generation);
+                // Cached drafts show at once; a fresh listing refreshes them.
+                self.loaders.insert(
+                    id.clone(),
+                    InventoryLoader::start(
+                        &self.cfg,
+                        &job,
+                        generation,
+                        sender.input_sender().clone(),
+                    ),
+                );
+                self.selected = Some(id.clone());
+                self.page = Page::Job(id.clone());
+                self.choosing = Some(id);
+                if widgets.leaflet.is_folded() {
+                    widgets.leaflet.set_visible_child(&widgets.content_box);
+                }
+                widgets.choose.focus();
+            }
+            AppMsg::Inventory(id, generation, ev) => {
+                widgets.choose.apply(&id, generation, ev);
+            }
+            AppMsg::ChooseRefresh(id) => {
+                let first = widgets.choose.is_first(&id);
+                widgets.choose.discard(&id);
+                sender.input(AppMsg::OpenChoose(id, first));
+            }
+            AppMsg::ChooseAdvanced(id) => {
+                if let Some(job) = self.cfg.job(&id).cloned() {
                     dialogs::filters::open(window, &self.cfg, job, sender.input_sender().clone());
                 }
             }
+            AppMsg::ChooseBack(id) => {
+                let first = widgets.choose.is_first(&id);
+                self.choosing = None;
+                self.loaders.remove(&id);
+                if first {
+                    // Step 1 again, with the draft kept for when the user returns.
+                    sender.input(AppMsg::ForJob(id, Box::new(AppMsg::EditJob)));
+                }
+            }
+            AppMsg::ChooseConfirm(id) => self.confirm_choice(&id, false, sender, widgets, window),
+            AppMsg::ChooseConfirmReplacing(id) => {
+                self.confirm_choice(&id, true, sender, widgets, window)
+            }
             AppMsg::FiltersSaved(id, mode, rules) => {
+                widgets.choose.discard(&id);
+                self.chosen_selection.remove(&id);
+                if self.choosing.as_deref() == Some(id.as_str()) {
+                    self.choosing = None;
+                }
                 match self.on_filters_saved(&id, mode, rules, sender) {
                     Ok(true) => {
                         if let Some(b) = self.store().blocked(&id) {
@@ -1551,6 +1771,10 @@ impl App {
                     return;
                 }
                 let view = self.views.get(&id);
+                if self.wants_choose(&id) {
+                    sender.input(AppMsg::OpenChoose(id, true));
+                    return;
+                }
                 if let Some(b) = self.store().blocked(&id) {
                     if b.reason == BlockReason::UnsafeLocalPath {
                         // Only choosing a different folder resolves this one.
@@ -1586,6 +1810,9 @@ impl App {
                     RowAction::None => {}
                     RowAction::OpenPreview => self.open_review(&id, window, sender),
                     RowAction::Review if ready => self.open_review(&id, window, sender),
+                    RowAction::Review if self.wants_choose(&id) => {
+                        sender.input(AppMsg::OpenChoose(id, true));
+                    }
                     RowAction::Review => {
                         let block = self
                             .store()
@@ -1948,7 +2175,11 @@ impl App {
                 self.selected_job()
                     .map(|j| j.display_label().to_string())
                     .unwrap_or_default(),
-                String::new(),
+                if self.choosing.is_some() {
+                    "Choose folders".to_string()
+                } else {
+                    String::new()
+                },
             ),
         };
         w.content_title.set_title(&title);
@@ -1984,6 +2215,10 @@ impl App {
             }
             Page::Activity => {
                 w.stack.set_visible_child_name("activity");
+                return;
+            }
+            Page::Job(id) if self.choosing.as_ref() == Some(id) => {
+                w.stack.set_visible_child_name("choose");
                 return;
             }
             Page::Job(_) => w.stack.set_visible_child_name("job"),
@@ -3051,6 +3286,8 @@ impl Component for App {
         stack.add_named(&ov_scroll, Some("overview"));
         stack.add_named(&dash_scroll, Some("job"));
         stack.add_named(&act_scroll, Some("activity"));
+        let choose = ChoosePage::new(&tx);
+        stack.add_named(&choose.root, Some("choose"));
 
         // Informational, dismissible notice when there is no tray but closing hides.
         let tray_text = ui::label(
@@ -3283,6 +3520,11 @@ impl Component for App {
             previews: PreviewManager::default(),
             review_windows: HashMap::new(),
             deleting: Vec::new(),
+            choosing: None,
+            loaders: HashMap::new(),
+            inventory_generation: 0,
+            chosen: Vec::new(),
+            chosen_selection: HashMap::new(),
             _ui_lock: ui_lock,
         };
         model.sync_watchers(&sender);
@@ -3321,6 +3563,7 @@ impl Component for App {
                 recent: ov_recent,
                 recent_key: String::new(),
             },
+            choose,
             act: ActivityPage {
                 title: act_title,
                 stack: act_stack,
@@ -3380,9 +3623,8 @@ impl Component for App {
         widgets: &mut Self::Widgets,
         msg: Self::CommandOutput,
         sender: ComponentSender<Self>,
-        root: &Self::Root,
+        _root: &Self::Root,
     ) {
-        let window: &gtk::Window = root.upcast_ref();
         match msg {
             CmdMsg::Polled(result) => {
                 self.poll_in_flight = false;
@@ -3439,18 +3681,13 @@ impl Component for App {
                 result,
             } => match result {
                 Ok(()) if needs_review => {
-                    // The job stays gated. Prepare the first preview in the background;
-                    // the user reviews it when they choose (toast or Review button).
-                    let kind = self
-                        .store()
-                        .blocked(&job_id)
-                        .map(|b| b.reason.recovery_kind())
-                        .unwrap_or(RunKind::ResyncDryRun);
-                    self.start_preview(&job_id, kind, false, &sender, widgets, window);
-                    toast(
-                        widgets,
-                        "Saved. Preparing a preview of the first sync\u{2026}",
-                    );
+                    // The job stays gated. Step 2: choose what syncs from a quick
+                    // inventory; the preview starts only when the user asks for it.
+                    self.chosen.retain(|c| c != &job_id);
+                    self.chosen_selection.remove(&job_id);
+                    widgets.choose.discard(&job_id);
+                    sender.input(AppMsg::OpenChoose(job_id, true));
+                    toast(widgets, "Saved. Choose what syncs, then prepare a preview.");
                 }
                 Ok(()) => toast(widgets, "Job saved"),
                 Err(e) => error_toast(
@@ -3469,6 +3706,15 @@ impl Component for App {
             }
             CmdMsg::JobRemoved(id, result) => {
                 self.deleting.retain(|d| d != &id);
+                if result.is_ok() {
+                    widgets.choose.discard(&id);
+                    self.loaders.remove(&id);
+                    self.chosen.retain(|c| c != &id);
+                    self.chosen_selection.remove(&id);
+                    if self.choosing.as_deref() == Some(id.as_str()) {
+                        self.choosing = None;
+                    }
+                }
                 match result {
                     Ok(()) => {
                         self.forget_job(&id);
