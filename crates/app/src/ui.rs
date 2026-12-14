@@ -26,6 +26,16 @@ pub const CSS: &str = r#"
 .task-chip { padding: 4px 12px; }
 .error-banner { padding: 10px 14px; border-radius: 12px; background: alpha(@error_color, 0.15); }
 .overview-row { padding: 10px 12px; }
+.row-progress { min-width: 120px; }
+.status-card { padding: 18px; }
+.banner-actions { margin-top: 6px; }
+.direction-up { color: @accent_color; }
+.direction-down { color: @success_color; }
+.alert-box.info { background: alpha(@accent_bg_color, 0.12); }
+.section-heading { font-weight: 800; font-size: 1.05em; }
+.dim-label { opacity: 0.72; }
+.navigation-sidebar > row:selected { background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; }
+.navigation-sidebar > row:selected .dim-label { color: inherit; opacity: 0.85; }
 "#;
 
 pub const STATE_CLASSES: [&str; 5] = [
@@ -46,6 +56,10 @@ pub struct StatusRow {
     icon: gtk::Image,
     spinner: gtk::Spinner,
     trail: Option<gtk::Label>,
+    /// Overview only: per-job progress under the state text.
+    pub progress: Option<gtk::ProgressBar>,
+    /// Overview only: trailing slot for the inline action and the row menu.
+    pub end: Option<gtk::Box>,
     last: std::cell::RefCell<String>,
 }
 
@@ -74,6 +88,15 @@ impl StatusRow {
         text.set_valign(gtk::Align::Center);
         text.append(&name);
         text.append(&sub);
+        let progress = overview.then(|| {
+            let p = gtk::ProgressBar::builder()
+                .visible(false)
+                .margin_top(4)
+                .build();
+            p.add_css_class("row-progress");
+            text.append(&p);
+            p
+        });
         let icon = gtk::Image::from_icon_name("content-loading-symbolic");
         let spinner = gtk::Spinner::builder().visible(false).build();
         let content = gtk::Box::builder()
@@ -91,6 +114,14 @@ impl StatusRow {
         if let Some(t) = &trail {
             content.append(t);
         }
+        let end = overview.then(|| {
+            let b = gtk::Box::builder()
+                .spacing(6)
+                .valign(gtk::Align::Center)
+                .build();
+            content.append(&b);
+            b
+        });
         let row = gtk::ListBoxRow::builder().child(&content).build();
         row.set_widget_name(&job.id);
         let paths = format!("{} ⇄ {}", job.local_path.display(), job.remote_spec());
@@ -102,6 +133,8 @@ impl StatusRow {
             icon,
             spinner,
             trail,
+            progress,
+            end,
             last: Default::default(),
         }
     }
@@ -145,6 +178,17 @@ impl StatusRow {
     }
 }
 
+impl StatusRow {
+    /// Overview only: the state text at the end of the row.
+    pub fn set_trail(&self, text: &str) {
+        if let Some(t) = &self.trail {
+            if t.label().as_str() != text {
+                t.set_label(text);
+            }
+        }
+    }
+}
+
 pub fn set_state_class(w: &impl IsA<gtk::Widget>, class: &str) {
     for c in STATE_CLASSES {
         w.remove_css_class(c);
@@ -184,8 +228,21 @@ pub fn heading(text: &str) -> gtk::Label {
     l
 }
 
+/// "Last synced 5 min ago" or "Never synced", for the overview rows.
+pub fn last_synced(t: Option<DateTime<Local>>) -> String {
+    match t {
+        Some(t) => format!("Last synced {}", relative(t)),
+        None => "Never synced".into(),
+    }
+}
+
 pub fn format_time(t: Option<DateTime<Local>>) -> String {
     let Some(t) = t else { return "Never".into() };
+    format!("{} ({})", t.format("%a %H:%M"), relative(t))
+}
+
+/// "just now", "5 min ago", "in 2 h 5 min".
+pub fn relative(t: DateTime<Local>) -> String {
     let now = Local::now();
     let delta = now.signed_duration_since(t);
     let rel = if delta.num_seconds().abs() < 60 {
@@ -206,7 +263,7 @@ pub fn format_time(t: Option<DateTime<Local>>) -> String {
             m => format!("in {} h {} min", m / 60, m % 60),
         }
     };
-    format!("{} ({rel})", t.format("%a %H:%M"))
+    rel
 }
 
 /// Open a URI (file:// or https://) with the user's default handler.
