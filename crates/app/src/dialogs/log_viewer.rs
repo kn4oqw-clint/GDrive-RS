@@ -20,6 +20,8 @@ const MAX_LINES_SHOWN: usize = 8000;
 pub fn open(parent: &gtk::Window, paths: &AppPaths, job: &Job) {
     let (win, header, content) =
         ui::dialog_window(parent, &format!("Log: {}", job.display_label()), 1000, 720);
+    // A viewer, not a decision: keep the main window usable while it is open.
+    win.set_modal(false);
     let sources = gtk::StringList::new(&["rclone log file", "systemd journal"]);
     let source = gtk::DropDown::builder().model(&sources).build();
     let levels = gtk::StringList::new(&[

@@ -15,7 +15,7 @@ use gdrive_sync_core::rc::human_bytes;
 use gdrive_sync_core::remote::{self, Entry};
 use relm4::{adw, gtk};
 
-use crate::app::{AppMsg, WindowHandoff};
+use crate::app::AppMsg;
 use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,13 +73,7 @@ struct Widgets {
 
 type Shared = Rc<RefCell<State>>;
 
-pub fn open(
-    parent: &gtk::Window,
-    cfg: &AppConfig,
-    job: Job,
-    tx: relm4::Sender<AppMsg>,
-    handoff: WindowHandoff,
-) {
+pub fn open(parent: &gtk::Window, cfg: &AppConfig, job: Job, tx: relm4::Sender<AppMsg>) {
     let state: Shared = Rc::new(RefCell::new(State {
         mode: job.filter_mode,
         rules: job.rules.clone(),
@@ -366,9 +360,9 @@ pub fn open(
         let (state, win) = (state.clone(), win.clone());
         save.connect_clicked(move |_| {
             let s = state.borrow();
-            // The app continues in this window (re-baseline review) or closes it.
-            ui::loading_page(&win, "Saving Exclusions", "Writing the new filter rules...");
-            handoff.borrow_mut().insert(s.job.id.clone(), win.clone());
+            // A required re-baseline preview starts in the background; no window
+            // stays open while it runs.
+            win.close();
             tx.emit(AppMsg::FiltersSaved(
                 s.job.id.clone(),
                 s.mode,

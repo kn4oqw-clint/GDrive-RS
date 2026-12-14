@@ -16,35 +16,137 @@ pub const CSS: &str = r#"
 .mono { font-family: monospace; }
 .delete-line { color: @error_color; font-weight: bold; }
 .job-list row { padding: 4px 2px; }
+.state-ok { color: @success_color; }
+.state-active { color: @accent_color; }
+.state-warning { color: @warning_color; }
+.state-error { color: @error_color; }
+.state-neutral { color: alpha(currentColor, 0.55); }
+.sidebar-section { margin: 12px 12px 2px 18px; }
+.task-strip { padding: 8px 18px; border-top: 1px solid alpha(currentColor, 0.12); }
+.task-chip { padding: 4px 12px; }
+.error-banner { padding: 10px 14px; border-radius: 12px; background: alpha(@error_color, 0.15); }
+.overview-row { padding: 10px 12px; }
 "#;
 
-pub fn css_class_for(status: gdrive_sync_core::status::JobStatus) -> &'static str {
-    use gdrive_sync_core::status::JobStatus::*;
-    match status {
-        Idle => "status-idle",
-        Syncing => "status-syncing",
-        Paused => "status-paused",
-        Offline => "status-offline",
-        Retrying => "status-retrying",
-        Error => "status-error",
-        AuthExpired => "status-authexpired",
-        Blocked => "status-blocked",
+pub const STATE_CLASSES: [&str; 5] = [
+    "state-ok",
+    "state-active",
+    "state-warning",
+    "state-error",
+    "state-neutral",
+];
+
+/// A job row for the sidebar and the overview: folder icon, name, muted state and a
+/// trailing status symbol (or spinner while previewing). The symbol shape and the text
+/// carry the state too, so color is never the only signal.
+pub struct StatusRow {
+    pub row: gtk::ListBoxRow,
+    name: gtk::Label,
+    sub: gtk::Label,
+    icon: gtk::Image,
+    spinner: gtk::Spinner,
+    trail: Option<gtk::Label>,
+    last: std::cell::RefCell<String>,
+}
+
+impl StatusRow {
+    /// `overview`: wider row with the state repeated as text beside the symbol.
+    pub fn new(job: &gdrive_sync_core::Job, overview: bool) -> Self {
+        let folder = gtk::Image::from_icon_name("folder-symbolic");
+        if overview {
+            folder.set_pixel_size(24);
+        }
+        let name = gtk::Label::builder()
+            .label(job.display_label())
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        name.add_css_class(if overview { "heading" } else { "body" });
+        let sub = gtk::Label::builder()
+            .label("Checking…")
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        sub.add_css_class("dim-label");
+        sub.add_css_class("caption");
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        text.append(&name);
+        text.append(&sub);
+        let icon = gtk::Image::from_icon_name("content-loading-symbolic");
+        let spinner = gtk::Spinner::builder().visible(false).build();
+        let content = gtk::Box::builder()
+            .spacing(12)
+            .margin_start(if overview { 12 } else { 6 })
+            .margin_end(if overview { 12 } else { 6 })
+            .margin_top(if overview { 10 } else { 4 })
+            .margin_bottom(if overview { 10 } else { 4 })
+            .build();
+        content.append(&folder);
+        content.append(&text);
+        let trail = overview.then(|| gtk::Label::builder().xalign(0.0).width_chars(14).build());
+        content.append(&spinner);
+        content.append(&icon);
+        if let Some(t) = &trail {
+            content.append(t);
+        }
+        let row = gtk::ListBoxRow::builder().child(&content).build();
+        row.set_widget_name(&job.id);
+        let paths = format!("{} ⇄ {}", job.local_path.display(), job.remote_spec());
+        row.set_tooltip_text(Some(&paths));
+        StatusRow {
+            row,
+            name,
+            sub,
+            icon,
+            spinner,
+            trail,
+            last: Default::default(),
+        }
+    }
+
+    /// Update in place (no rebuild), and only when something changed, so focus and
+    /// selection survive polling.
+    pub fn set_state(
+        &self,
+        job: &gdrive_sync_core::Job,
+        state: gdrive_sync_core::preview::DisplayState,
+        sub: &str,
+    ) {
+        let key = format!("{state:?}|{sub}|{}", job.display_label());
+        if *self.last.borrow() == key {
+            return;
+        }
+        *self.last.borrow_mut() = key;
+        self.name.set_label(job.display_label());
+        self.sub.set_label(sub);
+        let previewing = state == gdrive_sync_core::preview::DisplayState::Previewing;
+        self.spinner.set_visible(previewing);
+        self.spinner.set_spinning(previewing);
+        self.icon.set_visible(!previewing);
+        self.icon.set_icon_name(Some(state.icon_name()));
+        for c in STATE_CLASSES {
+            self.icon.remove_css_class(c);
+        }
+        self.icon.add_css_class(state.css_class());
+        if let Some(t) = &self.trail {
+            t.set_label(state.label());
+        }
+        let desc = format!(
+            "{}: {}. {} ⇄ {}",
+            job.display_label(),
+            sub,
+            job.local_path.display(),
+            job.remote_spec()
+        );
+        self.row
+            .update_property(&[gtk::accessible::Property::Description(&desc)]);
     }
 }
 
-pub const STATUS_CLASSES: [&str; 8] = [
-    "status-idle",
-    "status-syncing",
-    "status-paused",
-    "status-offline",
-    "status-retrying",
-    "status-error",
-    "status-authexpired",
-    "status-blocked",
-];
-
-pub fn set_status_class(w: &impl IsA<gtk::Widget>, class: &str) {
-    for c in STATUS_CLASSES {
+pub fn set_state_class(w: &impl IsA<gtk::Widget>, class: &str) {
+    for c in STATE_CLASSES {
         w.remove_css_class(c);
     }
     w.add_css_class(class);
@@ -184,34 +286,6 @@ pub fn set_page(win: &adw::Window, title: &str) -> (adw::HeaderBar, gtk::Box) {
     win.set_title(Some(title));
     win.set_content(Some(&outer));
     (header, content)
-}
-
-/// Show a spinner page while work runs in the background; returns the message label
-/// so callers can report the current step.
-pub fn loading_page(win: &adw::Window, title: &str, message: &str) -> gtk::Label {
-    let (header, content) = set_page(win, title);
-    header.set_show_end_title_buttons(false);
-    let spinner = gtk::Spinner::builder()
-        .spinning(true)
-        .width_request(48)
-        .height_request(48)
-        .halign(gtk::Align::Center)
-        .build();
-    let text = label(message);
-    text.set_halign(gtk::Align::Center);
-    text.set_justify(gtk::Justification::Center);
-    let page = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(18)
-        .valign(gtk::Align::Center)
-        .vexpand(true)
-        .margin_start(36)
-        .margin_end(36)
-        .build();
-    page.append(&spinner);
-    page.append(&text);
-    content.append(&page);
-    text
 }
 
 /// Run blocking work on a worker thread and deliver the result on the GTK thread.

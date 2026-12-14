@@ -10,7 +10,7 @@ use gdrive_sync_core::config::{suggest_job_id, AppConfig, Job, LogLevel};
 use gdrive_sync_core::remote::{self, RemoteInfo};
 use relm4::{adw, gtk};
 
-use crate::app::{AppMsg, WindowHandoff};
+use crate::app::AppMsg;
 use crate::ui;
 
 pub fn open(
@@ -18,7 +18,6 @@ pub fn open(
     cfg: &AppConfig,
     existing: Option<Job>,
     tx: relm4::Sender<AppMsg>,
-    handoff: WindowHandoff,
 ) {
     let is_new = existing.is_none();
     let base = existing.clone().unwrap_or_else(|| Job {
@@ -343,14 +342,9 @@ pub fn open(
             };
             let problems = job.validate(&others);
             if problems.is_empty() {
-                // Stay in this window: a loading page while the app sets the job up,
-                // then (for a new job) the initial review.
-                ui::loading_page(
-                    &win,
-                    "Setting Up Sync Job",
-                    "Saving the job and creating its systemd service and timer...",
-                );
-                handoff.borrow_mut().insert(job.id.clone(), win.clone());
+                // The app sets the job up in the background and, for a new job,
+                // prepares the first preview without opening a window.
+                win.close();
                 tx.emit(AppMsg::JobSaved(Box::new(job), is_new));
             } else {
                 errors.set_label(

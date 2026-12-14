@@ -129,12 +129,6 @@ pub fn open(
         .visible(false)
         .build();
     body.append(&link);
-    let (out_scroll, out_view) = ui::text_view(120);
-    let out_exp = gtk::Expander::builder()
-        .label("rclone output")
-        .child(&out_scroll)
-        .build();
-    body.append(&out_exp);
     content.append(
         &gtk::ScrolledWindow::builder()
             .child(&body)
@@ -192,18 +186,16 @@ pub fn open(
             cancel.set_visible(true);
             spinner.start();
             status.set_label("Waiting for you to sign in to Google in your browser...");
-            let (status, spinner, link, out_view, start, cancel, tx, name) = (
+            let (status, spinner, link, start, cancel, tx, name) = (
                 status.clone(),
                 spinner.clone(),
                 link.clone(),
-                out_view.clone(),
                 start.clone(),
                 cancel.clone(),
                 tx.clone(),
                 name.clone(),
             );
             gtk::glib::spawn_future_local(async move {
-                let buffer = out_view.buffer();
                 let mut last_error = String::new();
                 let mut code = None;
                 while let Ok(ev) = erx.recv().await {
@@ -216,8 +208,6 @@ pub fn open(
                             if l.contains("ERROR") || l.contains("Failed") {
                                 last_error = l.clone();
                             }
-                            let mut end = buffer.end_iter();
-                            buffer.insert(&mut end, &format!("{l}\n"));
                         }
                         Event::Exit(c) => {
                             code = Some(c);
