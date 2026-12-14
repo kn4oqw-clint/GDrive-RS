@@ -233,7 +233,7 @@ pub fn open(parent: &gtk::Window, cfg: &AppConfig, job: Job, tx: relm4::Sender<A
     panes.append(&side);
 
     let note = ui::dim_label(
-        "Saving changed rules requires a new baseline: rclone bisync refuses to run after a filter change until a reviewed re-sync. Files already synced are not deleted when you exclude them; they simply stop syncing.",
+        "After you save a change, you review a preview before syncing resumes. Excluding files does not delete them; they just stop syncing.",
     );
     note.set_margin_start(12);
     note.set_margin_end(12);

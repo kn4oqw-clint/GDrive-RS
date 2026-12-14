@@ -241,7 +241,7 @@ impl Job {
                 || self.local_path.starts_with(&other.local_path)
             {
                 errs.push(format!(
-                    "Local folder overlaps job \"{}\" ({}); overlapping bisync jobs corrupt each other's state.",
+                    "Local folder overlaps job \"{}\" ({}); overlapping sync jobs would corrupt each other's state.",
                     other.id,
                     other.local_path.display()
                 ));

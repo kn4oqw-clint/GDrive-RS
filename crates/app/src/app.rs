@@ -956,11 +956,7 @@ impl App {
             self.cfg.jobs.push(job);
             // No automatic run may happen before the reviewed initial resync.
             store
-                .block(
-                    &id,
-                    BlockReason::NeedsBaseline,
-                    "New job: review the initial sync before it starts.",
-                )
+                .block(&id, BlockReason::NeedsBaseline, "This folder is new.")
                 .map_err(|e| format!("{e:#}"))?;
         } else if let (Some(prev), Some(slot)) = (previous, self.cfg.job_mut(&id)) {
             let paths_changed = prev.local_path != job.local_path
@@ -980,7 +976,7 @@ impl App {
                     .block(
                         &id,
                         BlockReason::NeedsBaseline,
-                        "The local or remote folder changed: a new baseline is required.",
+                        "The local or remote folder changed.",
                     )
                     .map_err(|e| format!("{e:#}"))?;
                 store
@@ -1214,7 +1210,8 @@ impl App {
             (Some(t), Some(j)) => t.revision != input_revision(j),
             _ => false,
         };
-        w.update(&label, task, stale);
+        let first = !self.store().load(id).baseline_established;
+        w.update(&label, task, stale, first);
     }
 
     fn handle_notice(
@@ -1308,7 +1305,7 @@ impl App {
         let store = self.store();
         if store.load(id).baseline_established {
             store
-                .block(id, BlockReason::FiltersChanged, "Filter rules changed. rclone bisync needs a reviewed re-baseline before syncing again.")
+                .block(id, BlockReason::FiltersChanged, "What syncs changed.")
                 .map_err(|e| format!("{e:#}"))?;
         }
         self.restart_watcher(id, sender);
@@ -2518,7 +2515,13 @@ impl App {
             let action = match b.reason {
                 BlockReason::TooManyDeletes => "Review Deletions\u{2026}",
                 BlockReason::UnsafeLocalPath => "Edit Job\u{2026}",
-                _ => "Review and Re-baseline\u{2026}",
+                BlockReason::NeedsBaseline if self.wants_choose(&job.id) => {
+                    "Choose Folders\u{2026}"
+                }
+                BlockReason::NeedsBaseline if !self.store().load(&job.id).baseline_established => {
+                    "Review First Sync\u{2026}"
+                }
+                _ => "Review and Re-sync\u{2026}",
             };
             // A pending first or post-filter review is a decision, not a failure.
             let kind = if matches!(
@@ -3444,7 +3447,7 @@ impl Component for App {
             sender.spawn_oneshot_command(move || {
                 let version = match rclone_version(&cfg.settings.rclone_binary) {
                     Ok(((maj, min, _), line)) if (maj, min) < MIN_BISYNC_VERSION => Err(format!(
-                        "{line} is too old: bisync needs rclone {}.{} or newer.",
+                        "{line} is too old: two-way sync needs rclone {}.{} or newer.",
                         MIN_BISYNC_VERSION.0, MIN_BISYNC_VERSION.1
                     )),
                     Ok((_, line)) => Ok(line),

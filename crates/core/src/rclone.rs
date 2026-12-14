@@ -78,11 +78,11 @@ impl RunKind {
     pub fn label(self) -> &'static str {
         match self {
             RunKind::Sync => "Sync",
-            RunKind::DryRun => "Dry run",
-            RunKind::Resync => "Re-baseline (resync)",
-            RunKind::ResyncDryRun => "Re-baseline dry run",
+            RunKind::DryRun => "Preview",
+            RunKind::Resync => "Full sync (both sides)",
+            RunKind::ResyncDryRun => "Full sync preview",
             RunKind::Force => "Forced sync",
-            RunKind::ForceDryRun => "Forced sync dry run",
+            RunKind::ForceDryRun => "Forced sync preview",
         }
     }
 }

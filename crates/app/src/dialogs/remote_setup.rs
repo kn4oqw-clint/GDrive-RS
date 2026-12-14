@@ -89,7 +89,7 @@ pub fn open(
     let explain = ui::label(if reauth.is_some() {
         "Your browser opens for Google sign-in. After you allow access, rclone stores the new token in its own configuration."
     } else {
-        "Choose a name, then authorize. Your browser opens for Google sign-in; rclone waits for the confirmation and stores the token in its own configuration (never in this app's settings). The remote gets full Drive access (scope \"drive\"), which bisync needs."
+        "Choose a name, then authorize. Your browser opens for Google sign-in; rclone waits for the confirmation and stores the token in its own configuration (never in this app's settings). The remote gets full Drive access (scope \"drive\"), which two-way sync needs."
     });
     body.append(&explain);
     let name_row = adw::EntryRow::builder()

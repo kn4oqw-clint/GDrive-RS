@@ -91,7 +91,7 @@ pub fn open(
     let g_paths = adw::PreferencesGroup::builder()
         .title("Folders")
         .description(
-            "Use a folder on a local disk, never a mounted cloud drive. Native Google Docs, Sheets and Slides stay in Drive and are not synced. Changing a folder of an existing job requires a new reviewed baseline.",
+            "Use a folder on a local disk, never a mounted cloud drive. Native Google Docs, Sheets and Slides stay in Drive and are not synced. If you change a folder later, you review a preview before it syncs again.",
         )
         .build();
     let local_path = Rc::new(RefCell::new(base.local_path.clone()));
@@ -261,12 +261,12 @@ pub fn open(
     // Safety.
     let g_safe = adw::PreferencesGroup::builder()
         .title("Safety")
-        .description("Every run uses --check-access and --max-delete. These cannot be turned off.")
+        .description("Every run checks that both folders are reachable and limits deletions. These can\u{2019}t be turned off.")
         .build();
     let max_delete = ui::spin(1.0, 100.0, base.max_delete_percent as f64);
     g_safe.add(&ui::row_with(
         "Max delete (percent)",
-        "bisync aborts if more than this share of files would be deleted on either side.",
+        "The sync stops if more than this share of files would be deleted on either side.",
         &max_delete,
     ));
     let check_row = adw::EntryRow::builder()

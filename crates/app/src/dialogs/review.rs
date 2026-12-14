@@ -17,10 +17,13 @@ use crate::app::AppMsg;
 use crate::preview::{PreviewTask, TaskState};
 use crate::ui;
 
-fn intro(kind: RunKind) -> &'static str {
+fn intro(kind: RunKind, first: bool) -> &'static str {
     match kind {
+        RunKind::ResyncDryRun if first => {
+            "The first sync copies files that are on only one side to the other and deletes nothing. If a file differs, the newer copy wins and the older local copy is kept in a backup folder."
+        }
         RunKind::ResyncDryRun => {
-            "A re-baseline makes both sides match without deleting anything. Files that exist on only one side are copied to the other. Where a file differs, the newer copy wins: files that are newer on Google Drive are downloaded first (the older local copy is moved to a backup folder), then your local files are uploaded. Native Google Docs, Sheets and Slides stay in Drive and are not synced. Nothing has been changed yet."
+            "This re-syncs both sides and deletes nothing. If a file differs, the newer copy wins and the older local copy is kept in a backup folder."
         }
         RunKind::ForceDryRun => {
             "This preview skips the deletion safety limit. Check every deletion below and only continue if these deletions are intended. Nothing has been changed yet."
@@ -29,9 +32,10 @@ fn intro(kind: RunKind) -> &'static str {
     }
 }
 
-fn confirm_label(kind: RunKind) -> &'static str {
+fn confirm_label(kind: RunKind, first: bool) -> &'static str {
     match kind {
-        RunKind::ResyncDryRun => "Run Re-baseline",
+        RunKind::ResyncDryRun if first => "Start First Sync",
+        RunKind::ResyncDryRun => "Re-sync Both Sides",
         RunKind::ForceDryRun => "Sync and Delete",
         _ => "Sync Now",
     }
@@ -211,7 +215,8 @@ impl ReviewWindow {
     }
 
     /// Show the job's preview task. `task` is None after it was cancelled or confirmed.
-    pub fn update(&self, job_label: &str, task: Option<&PreviewTask>, stale: bool) {
+    /// first: the job has never synced, so its re-sync is called the first sync.
+    pub fn update(&self, job_label: &str, task: Option<&PreviewTask>, stale: bool, first: bool) {
         let Some(task) = task else {
             self.title.set_title(job_label);
             self.title.set_subtitle("No preview");
@@ -230,13 +235,14 @@ impl ReviewWindow {
         self.generation.set(task.generation);
         self.title.set_title(job_label);
         self.title.set_subtitle(match task.kind {
-            RunKind::ResyncDryRun => "Review and re-baseline",
+            RunKind::ResyncDryRun if first => "Review first sync",
+            RunKind::ResyncDryRun => "Review re-sync",
             RunKind::ForceDryRun => "Review deletions",
             _ => "Preview changes",
         });
         self.win.set_title(Some(&format!("Preview: {job_label}")));
-        self.intro.set_label(intro(task.kind));
-        self.confirm.set_label(confirm_label(task.kind));
+        self.intro.set_label(intro(task.kind, first));
+        self.confirm.set_label(confirm_label(task.kind, first));
         for c in ["suggested-action", "destructive-action"] {
             self.confirm.remove_css_class(c);
         }

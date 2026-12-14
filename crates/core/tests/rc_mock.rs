@@ -93,7 +93,7 @@ fn rc_stats_drive_the_dashboard_state() {
     assert!(alerts.is_empty());
     assert_eq!(view.status, JobStatus::Syncing);
     assert!(view.running);
-    assert_eq!(view.headline, "Synchronizing");
+    assert_eq!(view.headline, "Syncing");
     assert_eq!(view.detail, "2 of 3 files, 510.0 KiB/s");
     assert_eq!(view.errors, 1);
     let live = &view.stats.as_ref().unwrap().transferring;

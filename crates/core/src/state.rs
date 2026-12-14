@@ -78,11 +78,11 @@ impl BlockReason {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::NeedsBaseline => "Initial sync not done yet",
-            Self::FiltersChanged => "Filters changed: re-baseline required",
+            Self::NeedsBaseline => "First sync not done yet",
+            Self::FiltersChanged => "What syncs changed: review needed",
             Self::TooManyDeletes => "Stopped: too many deletes",
             Self::AccessCheckFailed => "Stopped: access check failed",
-            Self::Critical => "Stopped: critical bisync error",
+            Self::Critical => "Stopped: rclone hit a serious error",
             Self::UnsafeLocalPath => "Stopped: local folder is not on a local disk",
         }
     }
@@ -97,19 +97,19 @@ impl BlockReason {
 
     pub fn advice(self) -> &'static str {
         match self {
-            Self::NeedsBaseline => "Review the initial dry run and confirm it to create the sync baseline.",
+            Self::NeedsBaseline => "Choose what syncs, then review a preview before the first sync starts.",
             Self::FiltersChanged => {
-                "rclone bisync requires a fresh baseline after filter changes. Review the dry run, then confirm the re-baseline."
+                "Both sides need a fresh check before syncing resumes. Review the preview, then re-sync both sides."
             }
             Self::TooManyDeletes => {
-                "More files would be deleted than the max-delete limit allows. Review the deletions; if they are intended, force the sync."
+                "More files would be deleted than the deletion safety limit allows. Review the deletions; if they are intended, force the sync."
             }
             Self::AccessCheckFailed => {
-                "The check file is missing on one side, which usually means a path is wrong or a drive is not mounted. Fix that, then re-baseline."
+                "The check file is missing on one side, which usually means a path is wrong or a drive is not mounted. Fix that, then re-sync both sides."
             }
-            Self::Critical => "rclone aborted and requires a re-baseline. Review the dry run before confirming.",
+            Self::Critical => "rclone stopped and can't continue on its own. Review a preview, then re-sync both sides.",
             Self::UnsafeLocalPath => {
-                "The local folder is inside a mounted cloud or network filesystem, not on a local disk. Edit the job and choose a folder on a local disk; a reviewed baseline follows."
+                "The local folder is inside a mounted cloud or network filesystem, not on a local disk. Edit the job and choose a folder on a local disk; you review a preview before it syncs again."
             }
         }
     }

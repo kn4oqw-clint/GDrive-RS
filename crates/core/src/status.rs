@@ -33,7 +33,7 @@ impl JobStatus {
     pub fn label(self) -> &'static str {
         match self {
             JobStatus::Idle => "Idle",
-            JobStatus::Syncing => "Synchronizing",
+            JobStatus::Syncing => "Syncing",
             JobStatus::Paused => "Paused",
             JobStatus::Offline => "Offline",
             JobStatus::Retrying => "Retrying",
@@ -330,11 +330,11 @@ impl Watchdog {
         let (status, headline, detail) = if running {
             let headline = match st.current_run_kind {
                 Some(RunKind::Resync) if manual_running && !st.baseline_established => {
-                    "Synchronizing: initial sync".to_string()
+                    "Syncing: first sync".to_string()
                 }
-                Some(RunKind::Resync) if manual_running => "Synchronizing: re-baseline".to_string(),
-                Some(RunKind::Force) if manual_running => "Synchronizing: forced sync".to_string(),
-                _ => "Synchronizing".to_string(),
+                Some(RunKind::Resync) if manual_running => "Syncing: both sides".to_string(),
+                Some(RunKind::Force) if manual_running => "Syncing: forced sync".to_string(),
+                _ => "Syncing".to_string(),
             };
             let detail = match &obs.stats {
                 Some(s) => format!(
@@ -523,7 +523,7 @@ mod tests {
         };
         let (v, _) = w.evaluate(&job(), &GlobalSettings::default(), obs, Local::now());
         assert_eq!(v.status, JobStatus::Syncing);
-        assert_eq!(v.headline, "Synchronizing: initial sync");
+        assert_eq!(v.headline, "Syncing: first sync");
         assert!(
             v.block.is_some(),
             "the block is kept so the dashboard can still show it later"
