@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-12-14)
+
+- The dashboard and sidebar show "Synchronizing" (with live progress) while the
+  initial sync, a re-baseline or a forced sync runs, instead of the "Initial sync
+  not done yet" banner (#1).
+- New app icon: a network folder.
+
 ## 0.1.0 (2026-12-14)
 
 First public release.
