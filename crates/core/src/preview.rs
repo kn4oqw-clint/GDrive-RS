@@ -377,6 +377,8 @@ pub fn job_gates(i: GateInput) -> JobGates {
         Err("Checking this folder\u{2026}")
     } else if i.running {
         Err("A sync is already running")
+    } else if i.previewing && i.blocked {
+        Err("Review the changes when the preview finishes.")
     } else if i.previewing {
         Err("A preview is running. Sync when it finishes.")
     } else if i.blocked {
@@ -701,6 +703,15 @@ mod tests {
             ..base
         });
         assert!(previewing.cancel_preview && previewing.sync_now.is_err());
+        let review_preview = job_gates(GateInput {
+            previewing: true,
+            blocked: true,
+            ..base
+        });
+        assert_eq!(
+            review_preview.sync_now,
+            Err("Review the changes when the preview finishes.")
+        );
         assert!(job_gates(GateInput::default()).sync_now.is_err());
     }
 
