@@ -983,11 +983,7 @@ impl App {
         // will lift the block), show its progress instead of the block banner.
         let block_banner = block.as_ref().filter(|_| !view.is_some_and(|v| v.running));
         let alert: Option<(String, String, &str, bool)> = if let Some(b) = block_banner {
-            let button = match b.reason {
-                BlockReason::TooManyDeletes => "Review Deletions...",
-                BlockReason::UnsafeLocalPath => "Edit Job...",
-                _ => "Review and Re-baseline...",
-            };
+            let button = b.reason.action_label();
             Some((
                 b.reason.title().to_string(),
                 format!("{}\n\n{}", b.message, b.reason.advice()),

@@ -22,6 +22,7 @@ use gdrive_sync_core::remote;
 use gdrive_sync_core::runlog::{
     analyze_run, dry_run_copies, merge_resync_plan, planned_changes, PlannedAction, PlannedChange,
 };
+use gdrive_sync_core::state::BlockReason;
 use gdrive_sync_core::{AppPaths, LOCKED_EXIT_CODE};
 use relm4::{adw, gtk};
 
@@ -184,6 +185,8 @@ pub fn show_in(
         stop();
         gtk::glib::Propagation::Proceed
     });
+    // Kept for offering a follow-up review in this window (see `preview_follow_up`).
+    let follow_tx = tx.clone();
     {
         let (win, job_id) = (win.clone(), job.id.clone());
         confirm.connect_clicked(move |_| {
@@ -270,7 +273,37 @@ pub fn show_in(
             return;
         }
         if code != Some(0) {
-            return fail(failure_text(&lines, code));
+            let text = failure_text(&lines, code);
+            let follow_up =
+                analyze_run(&lines.iter().map(String::as_str).collect::<Vec<_>>(), code)
+                    .issue
+                    .filter(|_| code != Some(LOCKED_EXIT_CODE))
+                    .and_then(|issue| BlockReason::preview_follow_up(kind, &issue));
+            let Some((reason, next)) = follow_up else {
+                return fail(text);
+            };
+            // Offer the reviewed run that resolves the failure, so the user does not
+            // have to wait for a scheduled run to block the job first.
+            fail(format!("{text}\n\n{}", reason.advice()));
+            let next_btn = gtk::Button::with_label(reason.action_label());
+            next_btn.add_css_class(if next == RunKind::ForceDryRun {
+                "destructive-action"
+            } else {
+                "suggested-action"
+            });
+            header.pack_end(&next_btn);
+            confirm.set_visible(false);
+            let (win, cfg, paths, job, tx) = (
+                win.clone(),
+                cfg.clone(),
+                paths.clone(),
+                job.clone(),
+                follow_tx.clone(),
+            );
+            next_btn.connect_clicked(move |_| {
+                show_in(&win, &cfg, &paths, job.clone(), next, tx.clone());
+            });
+            return;
         }
 
         let mut changes = planned_changes(&lines.join("\n"));
