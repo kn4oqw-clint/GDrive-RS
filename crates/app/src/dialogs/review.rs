@@ -1,37 +1,21 @@
-//! Dry-run review: previews a bisync (plain, `--resync` or `--force`), summarizes the
-//! planned changes, and only then offers the real run. This is the safety gate for
-//! initial setup, re-baselines and forced runs.
+//! Preview review window. It only renders a preview that the app's PreviewManager
+//! owns: closing the window hides it and the preview keeps running; "Cancel preview"
+//! is the only way to stop it. The real run is offered only for a finished preview
+//! whose job inputs have not changed since it started.
 //!
-//! A re-baseline preview runs three steps in order: make sure the check files exist,
-//! list files that are newer on the remote (the real resync downloads those first,
-//! backing up the older local copies), then preview the resync itself.
-//!
-//! The review can take over an existing window (`show_in`), so adding a job or saving
-//! exclusions continues in the same window instead of opening another one.
+//! The window never shows rclone output. The full output is in the job log (View Log).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gdrive_sync_core::config::{AppConfig, Job, LogLevel};
-use gdrive_sync_core::hooks::{self, ExitInfo};
-use gdrive_sync_core::rclone::{
-    locked_bisync_argv, newer_from_remote_argv, spawn_streaming, ArgOptions, ProcessHandle, RunKind,
-};
-use gdrive_sync_core::remote;
-use gdrive_sync_core::runlog::{
-    analyze_run, dry_run_copies, merge_resync_plan, planned_changes, PlannedAction, PlannedChange,
-};
-use gdrive_sync_core::{AppPaths, LOCKED_EXIT_CODE};
+use gdrive_sync_core::rclone::RunKind;
+use gdrive_sync_core::runlog::PlannedAction;
 use relm4::{adw, gtk};
 
 use crate::app::AppMsg;
+use crate::preview::{PreviewTask, TaskState};
 use crate::ui;
-
-enum Event {
-    Line(String),
-    Exit(Option<i32>),
-}
 
 fn intro(kind: RunKind) -> &'static str {
     match kind {
@@ -39,351 +23,319 @@ fn intro(kind: RunKind) -> &'static str {
             "A re-baseline makes both sides match without deleting anything. Files that exist on only one side are copied to the other. Where a file differs, the newer copy wins: files that are newer on Google Drive are downloaded first (the older local copy is moved to a backup folder), then your local files are uploaded. Native Google Docs, Sheets and Slides stay in Drive and are not synced. Nothing has been changed yet."
         }
         RunKind::ForceDryRun => {
-            "This preview runs with --force, which bypasses the max-delete safety limit. Check every deletion below. Only confirm if these deletions are intended."
+            "This preview skips the deletion safety limit. Check every deletion below and only continue if these deletions are intended. Nothing has been changed yet."
         }
-        _ => "This preview shows what the next sync would do. Nothing is changed.",
+        _ => "This preview shows what the next sync would do. Nothing has been changed yet.",
     }
 }
 
 fn confirm_label(kind: RunKind) -> &'static str {
     match kind {
         RunKind::ResyncDryRun => "Run Re-baseline",
-        RunKind::ForceDryRun => "Force Sync",
+        RunKind::ForceDryRun => "Sync and Delete",
         _ => "Sync Now",
     }
 }
 
-const REVIEW_WIDTH: i32 = 900;
-/// Tallest the planned-changes list and the rclone output get before they scroll,
-/// which keeps the whole window within a 1080p screen.
-const PLAN_MAX_HEIGHT: i32 = 360;
-const OUTPUT_MAX_HEIGHT: i32 = 260;
+/// Most file rows the list builds; the rest are counted, and listed in View Log.
+const MAX_ROWS: usize = 2000;
 
-/// Resize the window to its content's natural height (GTK 4 applies a changed
-/// default size to a visible window; -1 means "natural").
-fn fit(win: &adw::Window) {
-    win.set_default_size(REVIEW_WIDTH, -1);
+pub struct ReviewWindow {
+    pub win: adw::Window,
+    title: adw::WindowTitle,
+    intro: gtk::Label,
+    risk_box: gtk::Box,
+    risk: gtk::Label,
+    spinner: gtk::Spinner,
+    status: gtk::Label,
+    summary: gtk::Label,
+    files: gtk::Expander,
+    plan: gtk::ListBox,
+    confirm: gtk::Button,
+    cancel_preview: gtk::Button,
+    rerun: gtk::Button,
+    view_log: gtk::Button,
+    /// Generation shown in the file list, so it is built once per result.
+    filled: Cell<u64>,
+    /// Generation the confirm button refers to.
+    generation: Rc<Cell<u64>>,
 }
 
-/// Open the review in a new window and return it.
-pub fn open(
-    parent: &gtk::Window,
-    cfg: &AppConfig,
-    paths: &AppPaths,
-    job: Job,
-    kind: RunKind,
-    tx: relm4::Sender<AppMsg>,
-) -> adw::Window {
-    // Height follows the content (see `fit`), so no default height.
-    let win = adw::Window::builder()
-        .transient_for(parent)
-        .modal(true)
-        .default_width(REVIEW_WIDTH)
-        .build();
-    show_in(&win, cfg, paths, job, kind, tx);
-    win.present();
-    win
-}
-
-/// Turn an existing window into the review.
-pub fn show_in(
-    win: &adw::Window,
-    cfg: &AppConfig,
-    paths: &AppPaths,
-    job: Job,
-    kind: RunKind,
-    tx: relm4::Sender<AppMsg>,
-) {
-    let (header, content) =
-        ui::set_page(win, &format!("{}: {}", kind.label(), job.display_label()));
-    let close = gtk::Button::with_label("Cancel");
-    header.pack_start(&close);
-    header.set_show_end_title_buttons(false);
-    header.set_show_start_title_buttons(false);
-    let confirm = gtk::Button::with_label(confirm_label(kind));
-    confirm.add_css_class(if kind == RunKind::ForceDryRun {
-        "destructive-action"
-    } else {
-        "suggested-action"
-    });
-    confirm.set_sensitive(false);
-    header.pack_end(&confirm);
-
-    let body = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_start(18)
-        .margin_end(18)
-        .margin_top(18)
-        .margin_bottom(18)
-        .build();
-    body.append(&ui::label(intro(kind)));
-    let status_box = gtk::Box::builder().spacing(8).build();
-    let spinner = gtk::Spinner::builder().spinning(true).build();
-    let status = ui::label("Starting...");
-    status_box.append(&spinner);
-    status_box.append(&status);
-    body.append(&status_box);
-    let summary = ui::label("");
-    summary.add_css_class("heading");
-    summary.set_visible(false);
-    body.append(&summary);
-    let plan = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .build();
-    plan.add_css_class("boxed-list");
-    // Both panes take their content's height up to a cap, then scroll, so the
-    // window can shrink and grow with them (see `fit`).
-    let plan_scroll = gtk::ScrolledWindow::builder()
-        .child(&plan)
-        .propagate_natural_height(true)
-        .max_content_height(PLAN_MAX_HEIGHT)
-        .build();
-    plan_scroll.set_visible(false);
-    body.append(&plan_scroll);
-    let (out_scroll, out_view) = ui::text_view(120);
-    out_scroll.set_vexpand(false);
-    out_scroll.set_propagate_natural_height(true);
-    out_scroll.set_max_content_height(OUTPUT_MAX_HEIGHT);
-    ui::ensure_tags(&out_view.buffer());
-    let out_exp = gtk::Expander::builder()
-        .label("rclone output")
-        .child(&out_scroll)
-        .build();
-    {
-        // Shrink when the output is hidden, grow when it is shown.
-        let win = win.clone();
-        out_exp.connect_expanded_notify(move |_| fit(&win));
-    }
-    body.append(&out_exp);
-    content.append(&body);
-    // A reused editor or exclusions window takes the review's size.
-    fit(win);
-
-    // Closing or cancelling stops whatever rclone process is running and the
-    // remaining steps.
-    let handle: Rc<RefCell<Option<ProcessHandle>>> = Rc::new(RefCell::new(None));
-    let cancelled = Rc::new(Cell::new(false));
-    let stop = {
-        let (handle, cancelled) = (handle.clone(), cancelled.clone());
-        move || {
-            cancelled.set(true);
-            if let Some(h) = handle.borrow().as_ref() {
-                h.cancel();
-            }
-        }
-    };
-    {
-        let (stop, win) = (stop.clone(), win.clone());
-        close.connect_clicked(move |_| {
-            stop();
-            win.close();
-        });
-    }
-    win.connect_close_request(move |_| {
-        stop();
-        gtk::glib::Propagation::Proceed
-    });
-    {
-        let (win, job_id) = (win.clone(), job.id.clone());
-        confirm.connect_clicked(move |_| {
-            tx.emit(AppMsg::ReviewConfirmed(
-                job_id.clone(),
-                kind.real_counterpart(),
-            ));
-            win.close();
-        });
-    }
-
-    let (cfg, paths, win) = (cfg.clone(), paths.clone(), win.clone());
-    gtk::glib::spawn_future_local(async move {
-        let fail = |text: String| {
-            spinner.stop();
-            status.set_label(&text);
-            status.add_css_class("status-error");
-            close.set_label("Close");
-            fit(&win);
-        };
-        let mut all_lines: Vec<String> = Vec::new();
-        let mut newer_on_remote: Vec<String> = Vec::new();
-
-        if kind == RunKind::ResyncDryRun {
-            status.set_label(&format!(
-                "Making sure the \"{}\" check file exists on both sides...",
-                job.check_filename
-            ));
-            let (c, j) = (cfg.clone(), job.clone());
-            match gtk::gio::spawn_blocking(move || remote::ensure_check_files(&c, &j)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return fail(format!("Could not create the check files: {e:#}")),
-                Err(_) => return fail("Creating the check files crashed.".into()),
-            }
-            if cancelled.get() {
-                return;
-            }
-            status.set_label("Looking for files that are newer on Google Drive...");
-            let argv =
-                newer_from_remote_argv(&cfg, &job, &paths, true, None, std::path::Path::new("/"));
-            let (lines, code) = match run_streamed(argv, &out_view, &handle).await {
-                Ok(r) => r,
-                Err(e) => return fail(e),
-            };
-            if cancelled.get() {
-                return;
-            }
-            if code != Some(0) {
-                return fail(failure_text(&lines, code));
-            }
-            newer_on_remote = dry_run_copies(&lines.join("\n"));
-            all_lines.extend(lines);
-        }
-
-        status.set_label("Comparing both sides (this lists every file and can take a while for large folders)...");
-        let mut argv = match locked_bisync_argv(&cfg, &job, &paths, kind, &ArgOptions::default()) {
-            Ok(a) => a,
-            Err(e) => return fail(format!("Cannot build the command: {e:#}")),
-        };
-        // The planned changes are logged at INFO; make sure they are visible.
-        if matches!(job.log_level, LogLevel::Notice | LogLevel::Error) {
-            argv.push("--log-level=INFO".into());
-        }
-        let (lines, code) = match run_streamed(argv, &out_view, &handle).await {
-            Ok(r) => r,
-            Err(e) => return fail(e),
-        };
-        all_lines.extend(lines.iter().cloned());
-
-        // Record the preview in the job log and history.
-        let exit = code
-            .map(ExitInfo::Exited)
-            .unwrap_or(ExitInfo::Signaled("TERM".into()));
-        let (p, id, recorded) = (paths.clone(), job.id.clone(), all_lines.clone());
-        ui::run_blocking(
-            move || hooks::record_app_run(&p, &id, kind, &recorded, exit),
-            |r| {
-                if let Err(e) = r {
-                    eprintln!("recording dry run: {e:#}");
-                }
-            },
-        );
-        if cancelled.get() {
-            return;
-        }
-        if code != Some(0) {
-            return fail(failure_text(&lines, code));
-        }
-
-        let mut changes = planned_changes(&lines.join("\n"));
-        if kind == RunKind::ResyncDryRun {
-            changes = merge_resync_plan(&newer_on_remote, changes);
-        }
-        spinner.stop();
-        status.set_label("Preview finished. Nothing has been changed yet.");
-        show_plan(&changes, &summary, &plan, &plan_scroll);
-        confirm.set_sensitive(true);
-        fit(&win);
-    });
-}
-
-/// Run one rclone command, streaming its output into the text view.
-async fn run_streamed(
-    argv: Vec<String>,
-    out_view: &gtk::TextView,
-    handle: &Rc<RefCell<Option<ProcessHandle>>>,
-) -> Result<(Vec<String>, Option<i32>), String> {
-    let (etx, erx) = async_channel::unbounded::<Event>();
-    let etx2 = etx.clone();
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    let h = spawn_streaming(
-        cmd,
-        move |l| {
-            let _ = etx.send_blocking(Event::Line(l));
-        },
-        move |c| {
-            let _ = etx2.send_blocking(Event::Exit(c));
-        },
-    )
-    .map_err(|e| format!("Could not start rclone: {e:#}"))?;
-    *handle.borrow_mut() = Some(h);
-    let buffer = out_view.buffer();
-    let mut lines = Vec::new();
-    let mut code = None;
-    while let Ok(ev) = erx.recv().await {
-        match ev {
-            Event::Line(l) => {
-                ui::append_log_line(&buffer, &l);
-                if lines.len() % 50 == 0 {
-                    ui::scroll_to_end(out_view);
-                }
-                lines.push(l);
-            }
-            Event::Exit(c) => {
-                code = c;
-                break;
-            }
-        }
-    }
-    ui::scroll_to_end(out_view);
-    handle.borrow_mut().take();
-    Ok((lines, code))
-}
-
-fn failure_text(lines: &[String], code: Option<i32>) -> String {
-    if code == Some(LOCKED_EXIT_CODE) {
-        return "Another run of this job is in progress. Try again when it has finished.".into();
-    }
-    let analysis = analyze_run(&lines.iter().map(String::as_str).collect::<Vec<_>>(), code);
-    let reason = analysis
-        .issue
-        .map(|i| format!("{}: {}", i.title(), i.message()))
-        .unwrap_or_else(|| "rclone reported an error.".into());
-    format!("The preview failed, so the real run is not offered.\n{reason}")
-}
-
-fn show_plan(
-    changes: &[PlannedChange],
-    summary: &gtk::Label,
-    plan: &gtk::ListBox,
-    plan_scroll: &gtk::ScrolledWindow,
-) {
-    let count = |a: PlannedAction| changes.iter().filter(|c| c.action == a).count();
-    let deletes = count(PlannedAction::DeleteLocal) + count(PlannedAction::DeleteRemote);
-    let described: Vec<String> = PlannedAction::ALL
-        .iter()
-        .map(|a| (*a, count(*a)))
-        .filter(|(_, n)| *n > 0)
-        .map(|(a, n)| a.count_phrase(n))
-        .collect();
-    summary.set_label(&if described.is_empty() {
-        "No changes needed: both sides already match.".to_string()
-    } else {
-        format!("Planned: {}.", described.join(", "))
-    });
-    if deletes > 0 {
-        summary.add_css_class("status-error");
-    }
-    summary.set_visible(true);
-    for c in changes.iter().take(2000) {
-        let row = adw::ActionRow::builder()
-            .title(gtk::glib::markup_escape_text(&c.path).as_str())
-            .subtitle(c.action.label())
+impl ReviewWindow {
+    pub fn new(parent: &gtk::Window, job_id: &str, tx: relm4::Sender<AppMsg>) -> Self {
+        // Not modal: the main window stays usable while a preview runs.
+        let win = adw::Window::builder()
+            .transient_for(parent)
+            .modal(false)
+            .default_width(760)
+            .default_height(480)
+            .hide_on_close(true)
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(match c.action {
-            PlannedAction::CopyToRemote => "go-up-symbolic",
-            PlannedAction::CopyToLocal => "go-down-symbolic",
-            PlannedAction::DeleteRemote | PlannedAction::DeleteLocal => "user-trash-symbolic",
-        }));
-        if c.action.is_delete() {
-            row.add_css_class("delete-line");
+        let (header, content) = ui::set_page(&win, "Preview");
+        let title = adw::WindowTitle::new("Preview", "");
+        header.set_title_widget(Some(&title));
+        let close = gtk::Button::with_label("Close");
+        close.set_tooltip_text(Some("Hide this window. The preview keeps running."));
+        header.pack_start(&close);
+        header.set_show_end_title_buttons(false);
+        let confirm = gtk::Button::with_label("Sync Now");
+        confirm.add_css_class("suggested-action");
+        confirm.set_sensitive(false);
+        header.pack_end(&confirm);
+
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(24)
+            .margin_bottom(24)
+            .build();
+        let risk = ui::label("");
+        risk.add_css_class("heading");
+        let risk_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        risk_icon.set_valign(gtk::Align::Start);
+        let risk_box = gtk::Box::builder().spacing(12).build();
+        risk_box.add_css_class("alert-box");
+        risk_box.add_css_class("error");
+        risk_box.append(&risk_icon);
+        risk_box.append(&risk);
+        risk_box.set_visible(false);
+        body.append(&risk_box);
+
+        let intro = ui::label("");
+        intro.add_css_class("dim-label");
+        body.append(&intro);
+
+        let spinner = gtk::Spinner::new();
+        let status = ui::label("");
+        status.set_hexpand(true);
+        let status_box = gtk::Box::builder().spacing(12).build();
+        status_box.append(&spinner);
+        status_box.append(&status);
+        body.append(&status_box);
+
+        let summary = ui::label("");
+        summary.add_css_class("title-4");
+        summary.set_visible(false);
+        body.append(&summary);
+
+        let plan = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        plan.add_css_class("boxed-list");
+        let plan_scroll = gtk::ScrolledWindow::builder()
+            .child(&plan)
+            .propagate_natural_height(true)
+            .max_content_height(360)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        let files = gtk::Expander::builder()
+            .label("Show files")
+            .child(&plan_scroll)
+            .visible(false)
+            .build();
+        body.append(&files);
+
+        let cancel_preview = gtk::Button::with_label("Cancel Preview");
+        cancel_preview.add_css_class("destructive-action");
+        let rerun = gtk::Button::with_label("Run a Fresh Preview");
+        let view_log = gtk::Button::with_label("View Log");
+        view_log.add_css_class("flat");
+        let actions = gtk::Box::builder().spacing(8).build();
+        actions.append(&cancel_preview);
+        actions.append(&rerun);
+        actions.append(&view_log);
+        body.append(&actions);
+
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&body)
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        content.append(&scroll);
+
+        let generation = Rc::new(Cell::new(0));
+        {
+            let win = win.clone();
+            close.connect_clicked(move |_| win.set_visible(false));
         }
-        plan.append(&row);
+        // Escape hides too; like Close, it never cancels the preview.
+        let keys = gtk::ShortcutController::new();
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
+            Some(gtk::CallbackAction::new(|w, _| {
+                w.set_visible(false);
+                gtk::glib::Propagation::Stop
+            })),
+        ));
+        win.add_controller(keys);
+        let id = job_id.to_string();
+        {
+            let (tx, id, generation) = (tx.clone(), id.clone(), generation.clone());
+            confirm.connect_clicked(move |_| {
+                tx.emit(AppMsg::ReviewConfirmed(id.clone(), generation.get()));
+            });
+        }
+        {
+            let (tx, id) = (tx.clone(), id.clone());
+            cancel_preview.connect_clicked(move |_| tx.emit(AppMsg::CancelPreview(id.clone())));
+        }
+        {
+            let (tx, id) = (tx.clone(), id.clone());
+            rerun.connect_clicked(move |_| tx.emit(AppMsg::RerunPreview(id.clone())));
+        }
+        {
+            let (tx, id) = (tx, id);
+            view_log.connect_clicked(move |_| tx.emit(AppMsg::ViewLogFor(id.clone())));
+        }
+
+        ReviewWindow {
+            win,
+            title,
+            intro,
+            risk_box,
+            risk,
+            spinner,
+            status,
+            summary,
+            files,
+            plan,
+            confirm,
+            cancel_preview,
+            rerun,
+            view_log,
+            filled: Cell::new(0),
+            generation,
+        }
     }
-    if changes.len() > 2000 {
-        plan.append(&ui::dim_label(&format!(
-            "...and {} more (see the rclone output).",
-            changes.len() - 2000
-        )));
+
+    /// Show the job's preview task. `task` is None after it was cancelled or confirmed.
+    pub fn update(&self, job_label: &str, task: Option<&PreviewTask>, stale: bool) {
+        let Some(task) = task else {
+            self.title.set_title(job_label);
+            self.title.set_subtitle("No preview");
+            self.spinner.stop();
+            self.status
+                .set_label("There is no preview for this folder right now.");
+            self.summary.set_visible(false);
+            self.files.set_visible(false);
+            self.risk_box.set_visible(false);
+            self.confirm.set_sensitive(false);
+            self.cancel_preview.set_visible(false);
+            self.rerun.set_visible(true);
+            self.view_log.set_visible(false);
+            return;
+        };
+        self.generation.set(task.generation);
+        self.title.set_title(job_label);
+        self.title.set_subtitle(match task.kind {
+            RunKind::ResyncDryRun => "Review and re-baseline",
+            RunKind::ForceDryRun => "Review deletions",
+            _ => "Preview changes",
+        });
+        self.win.set_title(Some(&format!("Preview: {job_label}")));
+        self.intro.set_label(intro(task.kind));
+        self.confirm.set_label(confirm_label(task.kind));
+        for c in ["suggested-action", "destructive-action"] {
+            self.confirm.remove_css_class(c);
+        }
+        self.confirm
+            .add_css_class(if task.kind == RunKind::ForceDryRun {
+                "destructive-action"
+            } else {
+                "suggested-action"
+            });
+
+        let active = task.is_active();
+        self.cancel_preview.set_visible(active);
+        self.spinner.set_visible(active);
+        self.spinner.set_spinning(active);
+        self.status.remove_css_class("status-error");
+        match &task.state {
+            TaskState::Running(_) | TaskState::WaitingForLock { .. } => {
+                self.status.set_label(&format!(
+                    "{}. You can close this window; the preview keeps running.",
+                    task.progress_text()
+                ));
+                self.summary.set_visible(false);
+                self.files.set_visible(false);
+                self.risk_box.set_visible(false);
+                self.rerun.set_visible(false);
+                self.view_log.set_visible(false);
+                self.confirm.set_sensitive(false);
+            }
+            TaskState::Failed { message, offline } => {
+                self.status.set_label(message);
+                self.status.add_css_class("status-error");
+                self.summary.set_visible(false);
+                self.files.set_visible(false);
+                self.risk_box.set_visible(false);
+                self.rerun.set_label(if *offline {
+                    "Retry"
+                } else {
+                    "Run a Fresh Preview"
+                });
+                self.rerun.set_visible(true);
+                self.view_log.set_visible(true);
+                self.confirm.set_sensitive(false);
+            }
+            TaskState::Ready(result) => {
+                let s = &result.summary;
+                if stale {
+                    self.status.set_label("The folder or exclusion rules changed after this preview started, so it can't be used. Run a fresh preview.");
+                    self.status.add_css_class("status-error");
+                } else {
+                    self.status
+                        .set_label("Preview finished. Nothing has been changed yet.");
+                }
+                self.risk.set_label(&s.risk().unwrap_or_default());
+                self.risk_box.set_visible(s.risk().is_some());
+                self.summary.set_label(&s.sentence());
+                self.summary.set_visible(true);
+                self.files.set_visible(!result.changes.is_empty());
+                self.rerun.set_label("Run a Fresh Preview");
+                self.rerun.set_visible(stale);
+                self.view_log.set_visible(false);
+                self.confirm.set_sensitive(!stale);
+                if self.filled.get() != task.generation {
+                    self.filled.set(task.generation);
+                    self.files.set_expanded(false);
+                    ui::clear_list(&self.plan);
+                    for c in result.changes.iter().take(MAX_ROWS) {
+                        let row = adw::ActionRow::builder()
+                            .title(gtk::glib::markup_escape_text(&c.path).as_str())
+                            .subtitle(match c.action {
+                                PlannedAction::CopyToRemote => "Will upload to Google Drive",
+                                PlannedAction::CopyToLocal => "Will download from Google Drive",
+                                PlannedAction::DeleteRemote => "Will be deleted from Google Drive",
+                                PlannedAction::DeleteLocal => "Will be deleted from this computer",
+                            })
+                            .build();
+                        row.add_prefix(&gtk::Image::from_icon_name(match c.action {
+                            PlannedAction::CopyToRemote => "go-up-symbolic",
+                            PlannedAction::CopyToLocal => "go-down-symbolic",
+                            PlannedAction::DeleteRemote | PlannedAction::DeleteLocal => {
+                                "user-trash-symbolic"
+                            }
+                        }));
+                        if c.action.is_delete() {
+                            row.add_css_class("delete-line");
+                        }
+                        self.plan.append(&row);
+                    }
+                    if result.changes.len() > MAX_ROWS {
+                        let more = ui::dim_label(&format!(
+                            "{} more files are listed in View Log.",
+                            result.changes.len() - MAX_ROWS
+                        ));
+                        more.set_margin_top(8);
+                        more.set_margin_bottom(8);
+                        more.set_margin_start(12);
+                        self.plan.append(&more);
+                    }
+                }
+            }
+        }
     }
-    plan_scroll.set_visible(!changes.is_empty());
 }

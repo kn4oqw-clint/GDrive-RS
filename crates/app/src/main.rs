@@ -5,6 +5,7 @@ mod app;
 mod dialogs;
 mod notify;
 mod poll;
+mod preview;
 mod tray;
 mod ui;
 
