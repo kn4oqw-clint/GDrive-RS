@@ -9,6 +9,7 @@ pub mod config;
 pub mod filters;
 pub mod hooks;
 pub mod inventory;
+pub mod listings;
 pub mod paths;
 pub mod perf;
 pub mod preview;

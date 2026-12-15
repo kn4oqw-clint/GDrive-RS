@@ -110,6 +110,10 @@ packaging/build-release.sh
   download; `runlog::planned_changes` drops it. Resync never deletes.
 - Listing file names join both full paths; very long paths fail ("file name too long").
 - RC `core/stats` and `core/transferred` work without auth.
+- Backend flags rename the remote: any `--drive-*` option set on the command line
+  makes `gdrive{xxxxx}` (md5 of the sorted `key='value'` overrides), and bisync names
+  its listings after it. `listings::adopt_newest` carries the prior listings over
+  before every run, so a flag change does not abort as "cannot find prior listings".
 
 When you change a parser, capture real rclone output (run bisync between two local
 folders; see `crates/core/tests/e2e_bisync.rs` for the alias-remote trick) and add

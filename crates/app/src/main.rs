@@ -79,6 +79,7 @@ fn run_hook(args: &[String]) -> ExitCode {
                 eprintln!("rclone-gdrive-manager: refusing to sync {job}: {reason}");
                 return ExitCode::FAILURE;
             }
+            hooks::adopt_listings(&paths, &cfg, job, kind);
             Ok(None)
         }
         "post-run" if hooks::skipped_by_condition() => Ok(None),

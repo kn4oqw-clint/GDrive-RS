@@ -161,6 +161,26 @@ pub fn post_run(
 /// Refuse to run when the job's local folder is not on a local disk (an rclone or
 /// other FUSE mount). Logs a refusal line that `runlog::analyze_run` classifies as
 /// `Issue::UnsafeLocalPath`, so the post-run hook blocks the job. Call after `pre_run`.
+/// Before a run: keep the job's prior bisync listings under the name this run uses
+/// (see `listings`). Never stops a run: problems are only reported on stderr, and
+/// bisync then behaves as it would have without this.
+pub fn adopt_listings(paths: &AppPaths, cfg: &AppConfig, job_id: &str, kind: RunKind) {
+    let Some(job) = cfg.job(job_id) else {
+        return;
+    };
+    match crate::listings::adopt_newest(cfg, job, paths, kind) {
+        Ok(Some(a)) => {
+            let line = format!(
+                "INFO  : rclone-gdrive-manager: bisync listings carried over after a change of rclone backend flags: {} -> {}",
+                a.from, a.to
+            );
+            runlog::append(&paths.log_file(job_id), &[line]).ok();
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("rclone-gdrive-manager: carrying over listings for {job_id}: {e:#}"),
+    }
+}
+
 pub fn check_local_folder(paths: &AppPaths, cfg: &AppConfig, job_id: &str) -> Result<(), String> {
     let Some(job) = cfg.job(job_id) else {
         return Ok(());
@@ -195,6 +215,7 @@ pub fn run_in_foreground(
     if check_local_folder(paths, cfg, job_id).is_err() {
         return post_run(paths, job_id, kind, ExitInfo::Exited(1), "transient");
     }
+    adopt_listings(paths, cfg, job_id, kind);
     // Survive the SIGTERM systemd sends the whole unit on stop, so the outcome still
     // gets recorded; rclone itself gets default signal handling back (run_child).
     unsafe {
